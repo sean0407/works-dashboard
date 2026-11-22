@@ -101,3 +101,42 @@ test('a second copy of an already registered file (same content hash) is skipped
  const plan=planChanges(headers,[known],[twin,file('fileGGGGGGGGGG','A902 新檔.pdf'),{...file('fileHHHHHHHHHH','A902 新檔 (1).pdf'),sha256:'sha-fileGGGGGGGGGG'}]);
  assert.equal(plan.append.length,1);assert.equal(at(plan.append[0],'原始檔名'),'A902 新檔.pdf');assert.equal(plan.duplicates,2);
 });
+
+test('monthly backup is named by month and reads its folder from 設定',()=>{
+ assert.equal(ctx.backupName('2026-12'),'沃克思後台備份 2026-12');
+ const head=['設定項目','設定值','說明'];
+ const settings=[head,['timezone','Asia/Taipei',''],['backup_folder_id','https://drive.google.com/drive/folders/1AbCdEfGhIjKlMn','']];
+ assert.equal(folderIdFrom(ctx.settingValue(settings,'backup_folder_id')),'1AbCdEfGhIjKlMn');
+ assert.equal(folderIdFrom('https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjKlMn'),'1AbCdEfGhIjKlMn');
+ assert.equal(folderIdFrom('https://drive.google.com/open?id=1AbCdEfGhIjKlMn'),'1AbCdEfGhIjKlMn');
+ assert.equal(ctx.settingValue(settings,'missing'),'');
+ assert.equal(ctx.settingValue([['x','y']],'timezone'),'','unknown headers give no value');
+});
+
+test('an emptied backup setting is reused instead of adding rows each install',()=>{
+ const head=['設定項目','設定值','說明'];
+ const values=[head,['backup_folder_id','',''],['backup_folder_id','https://drive.google.com/drive/folders/1Second00000','']];
+ assert.equal(ctx.settingValue(values,'backup_folder_id'),'https://drive.google.com/drive/folders/1Second00000','skips the empty duplicate');
+ const blankOnly=[head,['timezone','Asia/Taipei',''],['backup_folder_id','','']];
+ assert.equal(ctx.settingValue(blankOnly,'backup_folder_id'),'');
+ assert.equal(ctx.settingRowIndex(blankOnly,'backup_folder_id'),2,'install fills this row');
+ assert.equal(ctx.settingRowIndex(blankOnly,'missing'),-1);
+ const reordered=ctx.settingColumns(['說明','設定值','設定項目']);
+ assert.deepEqual({...reordered},{key:2,value:1,note:0});
+});
+
+test('a trashed backup of this month does not count as done',()=>{
+ const name='沃克思後台備份 2026-12';
+ assert.equal(ctx.hasLiveBackup([],name),false);
+ assert.equal(ctx.hasLiveBackup([{name,trashed:true}],name),false);
+ assert.equal(ctx.hasLiveBackup([{name,trashed:true},{name,trashed:false}],name),true);
+ assert.equal(ctx.hasLiveBackup([{name:'沃克思後台備份 2026-11',trashed:false}],name),false);
+});
+
+test('menu runs and own triggers pass the admin check; the public page does not',()=>{
+ assert.equal(ctx.adminAllowed(undefined,[],'boss@example.com','boss@example.com'),true,'menu: no event, same person');
+ assert.equal(ctx.adminAllowed({triggerUid:'42'},['42'],'',''),true,'own trigger');
+ assert.equal(ctx.adminAllowed({triggerUid:'99'},['42'],'',''),false,'unknown trigger');
+ assert.equal(ctx.adminAllowed(undefined,[],'','boss@example.com'),false,'anonymous visitor');
+ assert.equal(ctx.adminAllowed(undefined,[],'guest@example.com','boss@example.com'),false,'signed-in visitor');
+});

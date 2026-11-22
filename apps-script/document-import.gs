@@ -415,13 +415,16 @@ function digestBody(digest, today) {
 // ---------- Apps Script runtime ----------
 
 function onOpen() {
+  // 備份複本也帶著這支程式；不在複本裡顯示選單，以免有人在複本裡安裝排程或寄信。
+  if (SpreadsheetApp.getActive().getName().indexOf(BACKUP_PREFIX) === 0) return;
   var menu = SpreadsheetApp.getUi().createMenu('沃克思')
     .addItem('匯入新文件', 'importDocuments')
     .addItem('安裝每小時自動匯入', 'installHourlyImport')
     .addSeparator()
     .addItem('讀出新文件的金額', 'extractRecords')
     .addItem('立即寄出今日摘要', 'sendDailyDigest')
-    .addItem('安裝每日摘要信（早上 8 點）', 'installDailyDigest');
+    .addItem('安裝每日摘要信（早上 8 點）', 'installDailyDigest')
+    .addItem('安裝每月備份（每月 1 日）', 'installMonthlyBackup');
   // quote-signing.gs adds its items when it is installed in the same project.
   if (typeof addSigningMenu_ === 'function') menu = addSigningMenu_(menu);
   menu.addToUi();
@@ -617,6 +620,108 @@ function sendDailyDigest(e) {
   MailApp.sendEmail(to || Session.getEffectiveUser().getEmail(), '沃克思每日摘要 ' + today + '｜該追 ' + digest.followups.length + '・活動 ' + digest.activities.length + '・逾期 ' + digest.overdue.length, body);
 }
 
+
+// ---------- 每月備份 ----------
+// 每月 1 日把整份試算表複製一份到擁有者 Drive 的備份資料夾；複本不帶分享，只有安裝的帳號看得到。
+// 不會刪除或搬移任何檔案；資料夾不能用時只報錯，請人處理。
+
+var BACKUP_PREFIX = '沃克思後台備份 ';
+var BACKUP_KEY = 'backup_folder_id';
+
+/** Backup file name for a month given as yyyy-MM. */
+function backupName(month) { return BACKUP_PREFIX + month; }
+
+/** Column positions of 設定項目／設定值／說明 (−1 when absent). */
+function settingColumns(headers) {
+  var head = (headers || []).map(function (h) { return String(h).trim(); });
+  return { key: head.indexOf('設定項目'), value: head.indexOf('設定值'), note: head.indexOf('說明') };
+}
+
+/** First non-empty value of a 設定 key, or '' when there is none. */
+function settingValue(values, key) {
+  var c = settingColumns(values[0]);
+  if (c.key < 0 || c.value < 0) return '';
+  for (var i = 1; i < values.length; i++) {
+    if (String(values[i][c.key]).trim() !== key) continue;
+    var v = String(values[i][c.value] || '').trim();
+    if (v) return v;
+  }
+  return '';
+}
+
+/** 0-based index of the first row holding `key`, or −1. */
+function settingRowIndex(values, key) {
+  var c = settingColumns(values[0]);
+  if (c.key < 0) return -1;
+  for (var i = 1; i < values.length; i++) if (String(values[i][c.key]).trim() === key) return i;
+  return -1;
+}
+
+/** True when a file named `name` exists and is not in the trash. `files` is [{name, trashed}]. */
+function hasLiveBackup(files, name) {
+  return files.some(function (f) { return f.name === name && !f.trashed; });
+}
+
+function openBackupFolder_(id) {
+  var folder;
+  try { folder = DriveApp.getFolderById(id); } catch (err) {
+    throw new Error('打不開備份資料夾（可能已永久刪除，或屬於別的帳號）。請把「設定」backup_folder_id 的值清空後，再執行「安裝每月備份」。');
+  }
+  if (folder.isTrashed()) throw new Error('備份資料夾在垃圾桶裡，請先從 Drive 垃圾桶還原。');
+  return folder;
+}
+
+function backupSpreadsheet(e) {
+  requireAdmin_(e);
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) throw new Error('另一個備份正在進行，請稍後再試。');
+  try {
+    var ss = SpreadsheetApp.getActive();
+    var settings = ss.getSheetByName(SETTINGS_SHEET);
+    var folderId = settings ? folderIdFrom(settingValue(settings.getDataRange().getValues(), BACKUP_KEY)) : '';
+    if (!folderId) throw new Error('請先從選單執行「安裝每月備份」。');
+    var folder = openBackupFolder_(folderId);
+    var name = backupName(Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM'));
+    var files = [], it = folder.getFilesByName(name);
+    while (it.hasNext()) { var f = it.next(); files.push({ name: f.getName(), trashed: f.isTrashed() }); }
+    if (hasLiveBackup(files, name)) { toast_('本月備份已存在：' + name); return; }
+    DriveApp.getFileById(ss.getId()).makeCopy(name, folder);
+    toast_('已備份：' + name);
+  } finally { lock.releaseLock(); }
+}
+
+function installMonthlyBackup() {
+  requireAdmin_();
+  var ss = SpreadsheetApp.getActive();
+  var settings = ss.getSheetByName(SETTINGS_SHEET);
+  if (!settings) throw new Error('找不到「設定」分頁。');
+  var values = settings.getDataRange().getValues();
+  var missing = missingHeaders(values[0], ['設定項目', '設定值']);
+  if (missing.length) throw new Error('「設定」第 1 列缺少欄位：' + missing.join('、'));
+  var current = folderIdFrom(settingValue(values, BACKUP_KEY));
+  if (current) {
+    openBackupFolder_(current);
+  } else {
+    var url = DriveApp.createFolder('沃克思備份').getUrl();
+    var c = settingColumns(values[0]);
+    var at = settingRowIndex(values, BACKUP_KEY);
+    if (at > 0) {
+      settings.getRange(at + 1, c.value + 1).setValue(sheetSafe(url));
+    } else {
+      var row = values[0].map(function () { return ''; });
+      row[c.key] = BACKUP_KEY; row[c.value] = url;
+      if (c.note >= 0) row[c.note] = '每月備份：試算表複本存放處（只有擁有者看得到）';
+      settings.appendRow(sheetSafeRow(row));
+    }
+  }
+  var exists = ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'backupSpreadsheet'; });
+  if (!exists) ScriptApp.newTrigger('backupSpreadsheet').timeBased().onMonthDay(1).atHour(6).create();
+  backupSpreadsheet();
+}
+
+function toast_(message) {
+  try { SpreadsheetApp.getActive().toast(message, '沃克思', 6); } catch (err) { console.log(message); }
+}
 
 /** 檢查用：讀最新一份報價單與發票 PDF，把讀到的欄位寫進執行記錄，不會改動試算表。 */
 function debugExtract() {
