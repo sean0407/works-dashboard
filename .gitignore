@@ -49,6 +49,7 @@ yarn-error.log*
 
 # Private business notes (real figures, client names)
 /PRIVATE-NOTES.md
+/ACCOUNTS-PRIVATE.md
 
 # Local editor/agent config
 /.claude/
