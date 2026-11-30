@@ -34,7 +34,7 @@ export const DEVLOG:DevlogEntry[]=[
  {date:'2026-11-21',category:'網站功能',title:'期間改用年、季、月下拉選單',detail:'取代原本的月份輸入框。',ref:'1d61a6f · PR #7'},
  {date:'2026-11-22',category:'網站功能',title:'已開票案件自動列為結案',detail:'文件完整性把已開票的案件算成結案，並標示「自動結案」。',ref:'a2a27ae · PR #8'},
  {date:'2026-11-22',category:'報價簽回',title:'簽署選單需要案件列並保留版本紀錄',detail:'登記為「待寄送」的報價可以進入草稿選單；OCR 完成後重新讀取。',ref:'4587913 · f6f1fb1 · PR #9'},
- {date:'2026-11-23',category:'備份與維運',title:'每月自動備份試算表',detail:'Apps Script 每月把試算表複製一份到擁有者的 Drive。',ref:'cabcb6b'},
+ {date:'2026-11-23',category:'備份與維運',title:'每月自動備份試算表',detail:'Apps Script 每月把試算表複製一份到擁有者的 Drive；備份資料夾或複本若被共用給別人，就停止備份。',ref:'cabcb6b'},
  {date:'2026-11-30',category:'網站功能',title:'新增「開發歷程」分頁',detail:'側欄「系統」底下可以看到整個專案的開發紀錄，依類別篩選；之後每次開發都在這裡加一筆。'},
 ];
 

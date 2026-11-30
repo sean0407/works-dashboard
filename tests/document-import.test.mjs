@@ -133,6 +133,13 @@ test('a trashed backup of this month does not count as done',()=>{
  assert.equal(ctx.hasLiveBackup([{name:'沃克思後台備份 2026-11',trashed:false}],name),false);
 });
 
+test('backups refuse a folder or copy that anyone but the owner can open',()=>{
+ assert.deepEqual([...ctx.extraAccess('Owner@x.com',['owner@x.com'],'PRIVATE')],[]);
+ assert.deepEqual([...ctx.extraAccess('owner@x.com',[],'ANYONE_WITH_LINK')],['已開啟連結共用']);
+ assert.deepEqual([...ctx.extraAccess('owner@x.com',['a@x.com','A@x.com','b@x.com'],'PRIVATE')],['另外共用給 2 個帳號']);
+ assert.equal(ctx.extraAccess('owner@x.com',['a@x.com'],'DOMAIN').length,2);
+});
+
 test('menu runs and own triggers pass the admin check; the public page does not',()=>{
  assert.equal(ctx.adminAllowed(undefined,[],'boss@example.com','boss@example.com'),true,'menu: no event, same person');
  assert.equal(ctx.adminAllowed({triggerUid:'42'},['42'],'',''),true,'own trigger');

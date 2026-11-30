@@ -662,12 +662,36 @@ function hasLiveBackup(files, name) {
   return files.some(function (f) { return f.name === name && !f.trashed; });
 }
 
+/**
+ * Who besides the owner can open a Drive item. `access` is the DriveApp.Access name
+ * ('PRIVATE' means link sharing is off); `people` are the editor and viewer emails.
+ * Returns readable reasons; an empty list means only the owner can see it.
+ */
+function extraAccess(owner, people, access) {
+  var me = String(owner || '').toLowerCase();
+  var others = people.map(function (e) { return String(e || '').toLowerCase(); })
+    .filter(function (e, i, all) { return e && e !== me && all.indexOf(e) === i; });
+  var reasons = [];
+  if (String(access) !== 'PRIVATE') reasons.push('已開啟連結共用');
+  if (others.length) reasons.push('另外共用給 ' + others.length + ' 個帳號');
+  return reasons;
+}
+
+function driveExtraAccess_(item) {
+  var owner = item.getOwner() ? item.getOwner().getEmail() : '';
+  var people = item.getEditors().concat(item.getViewers()).map(function (u) { return u.getEmail(); });
+  return extraAccess(owner, people, item.getSharingAccess());
+}
+
 function openBackupFolder_(id) {
   var folder;
   try { folder = DriveApp.getFolderById(id); } catch (err) {
     throw new Error('打不開備份資料夾（可能已永久刪除，或屬於別的帳號）。請把「設定」backup_folder_id 的值清空後，再執行「安裝每月備份」。');
   }
   if (folder.isTrashed()) throw new Error('備份資料夾在垃圾桶裡，請先從 Drive 垃圾桶還原。');
+  // A copy inherits the folder's sharing, so a shared folder would expose the whole workbook.
+  var extra = driveExtraAccess_(folder);
+  if (extra.length) throw new Error('備份資料夾不是只有擁有者看得到（' + extra.join('、') + '），已停止備份。請在 Drive 取消共用，或把「設定」backup_folder_id 清空後重新「安裝每月備份」。');
   return folder;
 }
 
@@ -685,7 +709,12 @@ function backupSpreadsheet(e) {
     var files = [], it = folder.getFilesByName(name);
     while (it.hasNext()) { var f = it.next(); files.push({ name: f.getName(), trashed: f.isTrashed() }); }
     if (hasLiveBackup(files, name)) { toast_('本月備份已存在：' + name); return; }
-    DriveApp.getFileById(ss.getId()).makeCopy(name, folder);
+    var copy = DriveApp.getFileById(ss.getId()).makeCopy(name, folder);
+    var leaked = driveExtraAccess_(copy);
+    if (leaked.length) {
+      copy.setTrashed(true);
+      throw new Error('備份複本不是只有擁有者看得到（' + leaked.join('、') + '），已移到垃圾桶並停止備份。');
+    }
     toast_('已備份：' + name);
   } finally { lock.releaseLock(); }
 }
