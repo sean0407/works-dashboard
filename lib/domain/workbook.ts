@@ -7,8 +7,27 @@ export const METADATA_ACTION='get_spreadsheet_metadata';
 const definitions: Record<string,{sheet:string;columns:Record<string,string>}> = schema.collections;
 const statusFields:Record<string,string[]>={cases:['mode','status','executionStatus','closureStatus','reviewStatus'],invoices:['status'],receipts:['recordType'],documents:['kind','reviewStatus']};
 export type TargetConfig={spreadsheetId?:string;spreadsheetUrl?:string;driveFolderUrl?:string};
+/** Sheets another program writes (the quote-signing Apps Script appends columns it needs): read by header name, only
+ * the listed columns, so contact details in the other columns are never loaded. */
+const HEADER_MATCHED=new Set<string>(schema.headerMatched);
+/** The widest header-matched sheet the dashboard will read. */
+const HEADER_MATCHED_MAX_COLUMNS=60;
+function parseByHeader(def:{sheet:string;columns:Record<string,string>},values:unknown[][]):Row[]{
+ const head=(values[0]??[]).map(h=>text(h).trim());
+ const index=Object.entries(def.columns).map(([key,h])=>[key,head.indexOf(h)] as const);
+ const missing=index.filter(([,i])=>i<0).map(([key])=>def.columns[key]);
+ if(missing.length)throw Error(`「${def.sheet}」找不到欄位「${missing.join('、')}」；請保留第 1 列欄名。`);
+ const idColumn=index[0][1];
+ // A row without its ID is the other program's concern (it reports it there); it never blocks the dashboard.
+ return values.slice(1).filter(r=>text(r?.[idColumn]).trim()).map(r=>Object.fromEntries(index.map(([key,i])=>{
+  const value=r[i];if(value===''||value==null)return[key,null];
+  if(schema.dates.includes(key))return[key,parseDate(value)];
+  return[key,text(value).trim()||null];
+ })));
+}
 export function parseSheet(collection:string,values:unknown[][]):Row[]{
  const def=definitions[collection];if(!def)throw Error('未允許的工作表。');
+ if(HEADER_MATCHED.has(collection))return parseByHeader(def,values);
  const keys=Object.keys(def.columns),headers=Object.values(def.columns);
  if(!values[0]||headers.some((h,index)=>text(values[0][index]).trim()!==h))throw Error(`「${def.sheet}」欄位與資料契約不同；請保留第 1 列欄名及順序。`);
  return values.slice(1).map((r,index)=>({r,row:index+2})).filter(({r})=>r.some(v=>v!==null&&v!==undefined&&v!=='')).map(({r,row})=>{
@@ -38,15 +57,16 @@ export function checkRequest(req:{method:string;origin:string|null;url:string;us
  if(!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).length)return '讀取目標由伺服器指定，不能變更。';
  return null;
 }
-/** A sheet the dashboard can work without: 報價明細備份 only feeds the activity headcount estimate. */
-const OPTIONAL_SHEETS=new Set(['quoteItems']);
+/** Sheets the dashboard can work without: 報價明細備份 only feeds the activity headcount estimate, and 簽署 exists only
+ * once the quote-signing script is installed. */
+const OPTIONAL_SHEETS=new Set(['quoteItems','signatures']);
 const columnName=(n:number)=>{let result='';while(n>0){n--;result=String.fromCharCode(65+n%26)+result;n=Math.floor(n/26);}return result;};
 export async function loadWorkbook(invoke:(id:string,action:string,args:any)=>Promise<any>,config:TargetConfig,options:{pageSize?:number}={}):Promise<any>{
  if(!config.spreadsheetId||! /^[A-Za-z0-9_-]{8,200}$/.test(config.spreadsheetId))return{status:'configuration_required',message:'資料來源尚未完成設定；完成 Google Sheets 連結後即可讀取。'};
  const pageSize=Math.max(2,Math.min(options.pageSize??250,500));const maxRows=10000;
  const data:Dataset={};let failure:any=null;
  let entries=schema.sourceCollections.map(key=>[key,definitions[key]] as const);
- let sheetBounds:Map<string,number>;
+ let sheetBounds:Map<string,number>;const sheetWidths=new Map<string,number>();
  try{
   const result=await invoke(CONNECTOR_ID,METADATA_ACTION,{spreadsheet_id:config.spreadsheetId});
   if(result?.status!=='success')return result?.status?result:{status:'upstream_error',message:'來源未確認讀取成功。'};
@@ -60,6 +80,7 @@ export async function loadWorkbook(invoke:(id:string,action:string,args:any)=>Pr
    if(!grid||!Number.isInteger(grid.rowCount)||grid.rowCount<1||grid.columnCount<Object.keys(def.columns).length)throw Error(`「${def.sheet}」工作表不存在或欄數不足，請確認來源結構。`);
    if(grid.rowCount>maxRows)throw Error(`「${def.sheet}」工作表超過 10,000 列上限，請先分期封存；本次未顯示不完整總額。`);
    sheetBounds.set(def.sheet,grid.rowCount);
+   sheetWidths.set(def.sheet,HEADER_MATCHED.has(key)?Math.min(Number.isInteger(grid.columnCount)?grid.columnCount:0,HEADER_MATCHED_MAX_COLUMNS):Object.keys(def.columns).length);
   }
   entries=entries.filter(([,def])=>sheetBounds.has(def.sheet));
  }catch(error){return{status:'source_error',message:error instanceof Error?error.message:'工作表結構無法驗證。'};}
@@ -75,7 +96,7 @@ export async function loadWorkbook(invoke:(id:string,action:string,args:any)=>Pr
    const filled=(v:unknown)=>v!==''&&v!=null;
    ids.forEach((row,index)=>{if(filled(row[0])||filled(row[1]))lastRow=index+1;});
    for(let start=1;start<=lastRow;start+=pageSize){
-   const end=Math.min(start+pageSize-1,lastRow);const result=await invoke(CONNECTOR_ID,READ_ACTION,{spreadsheet_id:config.spreadsheetId,sheet_name:def.sheet,range:`A${start}:${columnName(Object.keys(def.columns).length)}${end}`,value_render_option:'UNFORMATTED_VALUE'});
+   const end=Math.min(start+pageSize-1,lastRow);const result=await invoke(CONNECTOR_ID,READ_ACTION,{spreadsheet_id:config.spreadsheetId,sheet_name:def.sheet,range:`A${start}:${columnName(sheetWidths.get(def.sheet)!)}${end}`,value_render_option:'UNFORMATTED_VALUE'});
    if(result?.status!=='success'){failure=result?.status?result:{status:'upstream_error',message:'來源未確認讀取成功。'};return;}
    const page=extractValues(result.result);values.push(...page);
    // Preserve physical row positions across completely empty intermediate pages.

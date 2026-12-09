@@ -27,7 +27,9 @@ test('signing script reads columns the dashboard schema defines',()=>{
  for(const h of Object.values(QUOTE_SIGN_HEADERS))assert.ok(quoteHeaders.includes(h),`報價版本 ${h}`);
  assert.equal(schema.collections.cases.sheet,'案件商機');
  assert.equal(schema.collections.quotes.sheet,'報價版本');
- assert.ok(!Object.values(schema.collections).some(c=>c.sheet==='簽署'),'簽署 is a new sheet, not one the dashboard validates yet');
+ // The dashboard may read 簽署 too: every column it reads must be one this script writes.
+ for(const c of Object.values(schema.collections).filter(c=>c.sheet==='簽署'))
+  for(const h of Object.values(c.columns))assert.ok(Object.values(SIGN_HEADERS).includes(h),`簽署 ${h}`);
 });
 
 test('working days skip weekends',()=>{
@@ -61,7 +63,7 @@ test('draft queue: take valid rows, flag invalid ones, expire overdue',()=>{
  ];
  const plan=planSendQueue(signHeaders,rows,'2026-11-17');
  assert.deepEqual([...plan.send],[3]);
- assert.deepEqual([...plan.invalid.map(p=>[p.index,p.reason])],[[4,'收件人Email 格式不正確']]);
+ assert.deepEqual([...plan.invalid.map(p=>[p.index,p.reason])],[[4,'收件人Email 格式不對，請直接改『收件人Email』欄，再按選單']]);
  assert.equal(plan.void,undefined,'older links are closed by the version rules, not by the queue');
  assert.deepEqual([...plan.expire],[1]);
 });
@@ -355,15 +357,22 @@ function signingWorld({versions=['V1'],gross=1200000}={}){
  return rt;
 }
 const queue=(rt,n,extra={})=>rt.book['簽署'].appendRow(sig({id:'sig_'+n,quoteId:'quo_'+n,caseId:'case_A701',sourceId:'doc_q'+n,recipientName:'陳先生',recipientEmail:'buyer@example.com',status:'待寄送',...extra}));
-/** Queues quote n, runs the menu and returns the token from the draft's link. */
-function issue(rt,n){
+/** Queues quote n, runs the menu, sends the draft from Gmail as the owner would, and returns the token of its link. */
+function issue(rt,n,{send=true}={}){
  queue(rt,n);
  const before=rt.log.drafts.length;
  rt.ctx.createSignDrafts();
  const d=rt.log.drafts[before];
  assert.ok(d,'a draft was created for quo_'+n);
+ if(send)rt.sendDrafts();
  return /[?&]t=([0-9a-f]{64})/.exec(d.body)[1];
 }
+/** Clicks the 簽署 row of signId (as the owner does before a row menu). */
+const selectSign=(rt,id)=>{const d=rt.book['簽署'].data;const r=d.findIndex((x,i)=>i>0&&x[d[0].indexOf('簽署ID')]===id);assert.ok(r>0,'no row '+id);rt.select('簽署',r+1);};
+const markSigned=(rt,id,doc)=>{selectSign(rt,id);rt.ui.choices.push('YES');rt.ui.prompts.push(doc);rt.ctx.markSignedFromMenu();};
+const voidRow=(rt,id)=>{selectSign(rt,id);rt.ui.choices.push('YES');rt.ctx.voidSignatureFromMenu();};
+const retryRow=(rt,id,choice)=>{selectSign(rt,id);rt.ui.choices.push(choice);rt.ctx.retrySendFromMenu();};
+const markSent=(rt,id)=>{selectSign(rt,id);rt.ui.choices.push('YES');rt.ctx.markSentFromMenu();};
 const findRow=(rt,sheet,header,value)=>{const data=rt.book[sheet].data;const c=data[0].indexOf(header);return data.find((r,i)=>i>0&&r[c]===value);};
 const setCell=(rt,sheet,keyHeader,key,header,value)=>{const r=findRow(rt,sheet,keyHeader,key);r[rt.book[sheet].data[0].indexOf(header)]=value;};
 const signRow=(rt,id)=>{const r=findRow(rt,'簽署','簽署ID',id);return Object.fromEntries(Object.entries(SIGN_HEADERS).map(([k,h])=>[k,r[signHeaders.indexOf(h)]]));};
@@ -382,7 +391,7 @@ test('gap 5: nothing mails a client on its own; the menu only makes Gmail drafts
  assert.equal(rt.log.drafts[0].to,'buyer@example.com');
  assert.match(rt.log.drafts[0].body,/驗證碼/);
  const row=signRow(rt,'sig_1');
- assert.equal(row.status,'已寄送');
+ assert.equal(row.status,'草稿已建立','a draft is not a sent e-mail');
  assert.equal(row.tokenHash,sha(token));
  assert.match(row.snapshot,/^[0-9a-f]{64}$/);
  assert.equal(row.sha256,sha('%PDF-1.4 quote V1'));
@@ -457,7 +466,7 @@ test('gap 2: a change to amount, PDF, recipient or case after the link was made 
   assert.throws(()=>rt.ctx.downloadQuotePdf(token),/無法下載/,name);
   assert.throws(()=>rt.ctx.submitSignature(token,{...payload,code:'123456'}),/重新確認/,name);
   assert.equal(rt.log.sent.length,0,name);
-  rt.ui.prompts.push('sig_1','doc_q1');rt.ctx.markSignedFromMenu();
+  markSigned(rt,'sig_1','doc_q1');
   assert.match(rt.log.alerts.at(-1),/未標記/,name+': the menu refuses too');
  }
 });
@@ -485,7 +494,7 @@ test('gap 3: an older or voided version never becomes signable again',()=>{
  const t1=issue(rt,1);
  const t2=issue(rt,2);
  assert.equal(signRow(rt,'sig_1').status,'已作廢','issuing V2 closes V1');
- rt.ui.prompts.push('sig_2');rt.ctx.voidSignatureFromMenu();
+ voidRow(rt,'sig_2');
  assert.equal(signRow(rt,'sig_2').status,'已作廢');
  // Someone types the old statuses back into the sheet.
  setCell(rt,'簽署','簽署ID','sig_1','簽署狀態','已寄送');
@@ -496,7 +505,7 @@ test('gap 3: an older or voided version never becomes signable again',()=>{
  }
  assert.equal(signRow(rt,'sig_1').status,'已作廢','the audit log puts the status back');
  assert.equal(signRow(rt,'sig_2').status,'已作廢');
- rt.ui.prompts.push('sig_1','doc_q1');rt.ctx.markSignedFromMenu();
+ markSigned(rt,'sig_1','doc_q1');
  assert.match(rt.log.alerts.at(-1),/未標記/);
  // V1 cannot even get a fresh link while V2 has been issued: the owner issues V3 to go back to V1's terms.
  queue(rt,1,{id:'sig_1b'});
@@ -610,7 +619,7 @@ test('review: a duplicated 簽署ID gets no link, and a code only works for the 
  rt2.book['報價版本'].appendRow(quote({id:'quo_2',caseId:'case_A701',title:'A701 互補',version:'V1',groupId:'gx',role:'互補',gross:5000,effective:'否',sourceId:'doc_q1'}));
  const a=issue(rt2,1);
  rt2.book['簽署'].appendRow(sig({id:'sig_2',quoteId:'quo_2',caseId:'case_A701',sourceId:'doc_q1',recipientEmail:'other@example.com',status:'待寄送'}));
- rt2.ctx.createSignDrafts();
+ rt2.ctx.createSignDrafts();rt2.sendDrafts();
  const b=/[?&]t=([0-9a-f]{64})/.exec(rt2.log.drafts[1].body)[1];
  rt2.ctx.requestSignCode(a);
  const codeA=mailedCode(rt2);
@@ -624,16 +633,16 @@ test('review: a signed link serves nothing more, and the menu repairs only a con
  rt.ctx.submitSignature(token,{...payload,code:mailedCode(rt)});
  assert.throws(()=>rt.ctx.downloadQuotePdf(token),/無法下載/);
  const docId=signRow(rt,'sig_1').signedDocId;
- rt.ui.prompts.push('sig_1',docId);rt.ctx.markSignedFromMenu();
+ markSigned(rt,'sig_1',docId);
  assert.match(rt.log.alerts.at(-1),/已經是已簽回/);
  setCell(rt,'報價版本','報價ID','quo_1','含稅金額',999);
- rt.ui.prompts.push('sig_1',docId);rt.ctx.markSignedFromMenu();
+ markSigned(rt,'sig_1',docId);
  assert.match(rt.log.alerts.at(-1),/未變更：.*快照雜湊不符/);
  // A bare 已簽回 typed by hand, without the event or a document, is not repaired.
  const rt2=signingWorld();
  issue(rt2,1);
  setCell(rt2,'簽署','簽署ID','sig_1','簽署狀態','已簽回');
- rt2.ui.prompts.push('sig_1','doc_q1');rt2.ctx.markSignedFromMenu();
+ markSigned(rt2,'sig_1','doc_q1');
  assert.match(rt2.log.alerts.at(-1),/沒有簽回事件/);
  assert.equal(findRow(rt2,'案件商機','案件ID','case_A701')[caseHeaders.indexOf('簽回文件ID')],'');
 });
@@ -676,7 +685,7 @@ test('review: editing or moving a voided newer quote does not let the older vers
  const rt=signingWorld({versions:['V1','V2']});
  issue(rt,1);issue(rt,2);
  assert.equal(signRow(rt,'sig_2').versionRecord,versionRecordFor('case_A701|g1',2));
- rt.ui.prompts.push('sig_2');rt.ctx.voidSignatureFromMenu();
+ voidRow(rt,'sig_2');
  setCell(rt,'報價版本','報價ID','quo_2','報價組ID','g9');
  setCell(rt,'報價版本','報價ID','quo_2','版本','V0');
  queue(rt,1,{id:'sig_1b'});
@@ -727,13 +736,13 @@ test('follow-up: an issued link keeps the group and version it was issued under'
  setCell(rt,'簽署','簽署ID','sig_1','簽署狀態','已過期');
  issue(rt,2);
  setCell(rt,'報價版本','報價ID','quo_1','原案互補追加','互補');
- rt.ui.prompts.push('sig_1','doc_q1');rt.ctx.markSignedFromMenu();
+ markSigned(rt,'sig_1','doc_q1');
  assert.match(rt.log.alerts.at(-1),/未標記：.*在連結產生後變更/);
  // An interrupted V2 put back in the queue still closes V1: its draft may have reached the client.
  const rt2=signingWorld({versions:['V1','V2']});
  issue(rt2,2);
  setCell(rt2,'簽署','簽署ID','sig_2','簽署狀態','寄送失敗');
- rt2.ui.prompts.push('sig_2');rt2.ui.choices.push('YES');rt2.ctx.retrySendFromMenu();
+ retryRow(rt2,'sig_2','YES');
  assert.equal(signRow(rt2,'sig_2').status,'待寄送');
  assert.equal(signRow(rt2,'sig_2').tokenHash,'');
  assert.ok(signRow(rt2,'sig_2').versionRecord);
@@ -779,19 +788,19 @@ test('follow-up: menu repair needs the document the 簽回 event recorded; a mis
  const docId=signRow(rt,'sig_1').signedDocId;
  assert.equal(signedEventDocId(rt.book['簽署事件'].data,'sig_1'),docId);
  setCell(rt,'簽署','簽署ID','sig_1','簽回文件ID','doc_q1');
- rt.ui.prompts.push('sig_1','doc_q1');rt.ctx.markSignedFromMenu();
+ markSigned(rt,'sig_1','doc_q1');
  assert.match(rt.log.alerts.at(-1),/與簽回事件記錄的不同/);
  // 已簽回 plus a document typed by hand: no certificate backs it, so no event is made up and no repair runs.
  const rt2=signingWorld();
  issue(rt2,1);
  setCell(rt2,'簽署','簽署ID','sig_1','簽署狀態','已簽回');setCell(rt2,'簽署','簽署ID','sig_1','簽回文件ID','doc_q1');
- rt2.ui.prompts.push('sig_1','doc_q1');rt2.ctx.markSignedFromMenu();
+ markSigned(rt2,'sig_1','doc_q1');
  assert.match(rt2.log.alerts.at(-1),/沒有簽回事件/);
  assert.ok(!rt2.book['簽署事件'].data.some(r=>r[2]==='簽回'));
  const rt3=signingWorld();
  issue(rt3,1);
  rt3.book['案件商機'].data.pop();
- rt3.ui.prompts.push('sig_1','doc_q1');rt3.ctx.markSignedFromMenu();
+ markSigned(rt3,'sig_1','doc_q1');
  assert.match(rt3.log.alerts.at(-1),/找不到案件/);
  assert.equal(signRow(rt3,'sig_1').status,'已寄送');
 });

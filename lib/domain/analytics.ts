@@ -4,7 +4,7 @@ export type Dataset = Record<string, Row[]>;
 export type Period = { start: string | null; end: string | null };
 export type Filters = { period: Period; today: string; clientId?: string; brand?: string; status?: string; search?: string; activity?: Period };
 export type Issue = { type: string; caseId?: string; description: string };
-export type DerivedCase = Row & { won: boolean; lost: boolean; closed: boolean; saleDate: string | null; saleNet: number | null; historical: boolean; certified: boolean; unverifiedWon: boolean; stage: CaseStage; stageFlag: string | null; invoicedGross: number | null; invoicedNet: number | null; paymentTypes: string; derivedStatus: string };
+export type DerivedCase = Row & { won: boolean; lost: boolean; closed: boolean; saleDate: string | null; saleNet: number | null; saleNetBasis: 'invoice' | 'quote' | null; historical: boolean; certified: boolean; unverifiedWon: boolean; stage: CaseStage; stageFlag: string | null; invoicedGross: number | null; invoicedNet: number | null; paymentTypes: string; derivedStatus: string };
 export type DerivedInvoice = Row & {balance:number|null;paid:number|null;overdue:boolean};
 const INVOICE_STATUSES=['有效','作廢','待核對'];
 const CASE_STATUSES=['需求接洽','準備報價','已報價待確認','已成交','未成交','取消','待核對'];
@@ -170,6 +170,16 @@ export function derive(data: Dataset, filters: Filters) {
     const allocated=sumKnown(mine.map(a=>money(a.amount)));
     if(money(r.amount)===null || allocated>(money(r.amount)??0)+0.01){invalidReceipt.add(text(r.id));mine.forEach(a=>invalidInvoice.add(text(a.invoiceId)));issues.push({type:'allocation',description:'分配金額超過實收或實收金額未確認。'});}
   }
+  // A confirmed bank receipt only reduces receivables through its allocations: an unallocated remainder leaves the
+  // invoice open or overdue with no hint, so it is queued for review.
+  for(const r of receipts){
+    const amount=money(r.amount);if(!yes(r.verified)||amount===null||invalidReceipt.has(text(r.id)))continue;
+    const mine=allocationsByReceipt.get(r.id)??[];const allocated=sumKnown(mine.map(a=>money(a.amount)));
+    if(allocated>=amount-0.01)continue;
+    const caseIds=[...new Set(mine.map(a=>text(a.caseId)).filter(Boolean))];
+    const n=(v:number)=>Math.round(v).toLocaleString('zh-TW');
+    issues.push({type:'unallocated_receipt',caseId:caseIds.length===1?caseIds[0]:undefined,description:`收款 ${text(r.id)}${parseDate(r.date)?`（入帳日 ${parseDate(r.date)}）`:''}已確認，實收含稅 ${n(amount)}，${allocated?`只分配 ${n(allocated)}，`:'尚未分配到任何發票，'}還有 ${n(amount-allocated)} 未分配；對應發票會繼續顯示未收或逾期，請在「收款」分頁補上分配列（對應發票與分配含稅）。`});
+  }
   for(const inv of allInvoices){
     if(sumKnown((allocationsByInvoice.get(inv.id)??[]).map(a=>money(a.amount)))>(money(inv.gross)??Infinity)+0.01){invalidInvoice.add(text(inv.id));issues.push({type:'allocation',caseId:text(inv.caseId),description:'發票分配超過含稅金額，餘額暫不認定。'});}
   }
@@ -192,8 +202,11 @@ export function derive(data: Dataset, filters: Filters) {
     const groups = new Set(effective.map(q=>text(q.groupId||'main')));
     const conflict=[...groups].some(group=>{const versions=effective.filter(q=>text(q.groupId||'main')===group);return versions.length>1&&!complementaryBundle(versions);});
     if(conflict)issues.push({type:'quote_versions',caseId:text(c.id),description:'同一報價組有多個有效版本，請確認唯一成交版本。'});
-    // Actual valid invoice net replaces contract snapshots for sales analysis.
-    const saleNet = invoices.length?completeSum(invoices.map(i=>money(i.net))):null;
+    // Actual valid invoice net replaces contract snapshots for sales analysis. Signed but not invoiced yet: the
+    // effective deal version's quote net (all effective groups of the case), shown as 依報價 until an invoice exists.
+    const quoteDeal=!historical&&!invoices.length&&effective.length&&!conflict?completeSum(effective.map(q=>money(q.net))):null;
+    const saleNet = invoices.length?completeSum(invoices.map(i=>money(i.net))):quoteDeal;
+    const saleNetBasis = !won?null:invoices.length?'invoice' as const:quoteDeal!==null?'quote' as const:null;
     const expected=money(c.expectedInvoiceGross);
     const schedules=schedulesByCase.get(c.id)??[];
     const milestoneTotal=completeSum(schedules.map(s=>money(s.expectedGross)));
@@ -216,7 +229,7 @@ export function derive(data: Dataset, filters: Filters) {
     const invoicedNet=invoices.length?completeSum(invoices.map(i=>money(i.net))):null;
     // 全款／訂金／尾款／追加 from the case's valid invoices, in billing order.
     const paymentTypes=PAYMENT_ORDER.filter(t=>invoices.some(i=>text(i.type).includes(t))).join('＋');
-    return {...c,won,lost,closed,stage,stageFlag,invoicedGross,invoicedNet,paymentTypes,saleDate,saleNet:won?saleNet:null,historical,certified,unverifiedWon,derivedStatus:won?'已成交':lost?'未成交':unverifiedWon?'待核對':text(c.status)||'待核對'};
+    return {...c,won,lost,closed,stage,stageFlag,invoicedGross,invoicedNet,paymentTypes,saleDate,saleNet:won?saleNet:null,saleNetBasis,historical,certified,unverifiedWon,derivedStatus:won?'已成交':lost?'未成交':unverifiedWon?'待核對':text(c.status)||'待核對'};
   });
   const caseDimensions=caseList.filter(c=>{
     if(filters.brand&&c.brand!==filters.brand)return false;

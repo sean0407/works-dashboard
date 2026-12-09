@@ -13,9 +13,11 @@
  *   也可由 Claude 直接寫「已寄送」，但必須照 QUOTE-SIGNING-zh-TW.md 的公式填好 token雜湊、原檔SHA256 與快照雜湊。
  * - 本程式負責之後的所有狀態（檢視、簽回、過期、作廢），以及簽回時寫入案件的欄位。
  *
- * 狀態：草稿 → 待寄送 → 寄送中 → 已寄送 → 已檢視 → 已簽回／已拒絕／已過期；任何未完成的狀態都可能變成已作廢。
- * 「已寄送」表示連結已產生、草稿已建立；連結從這一刻起有效。
- * 寄送中：建立草稿前先寫入，草稿建好才改已寄送；執行中斷時留在這個狀態，下次改為寄送失敗，不會自動重建。
+ * 狀態：草稿 → 待寄送 → 寄送中 → 草稿已建立 → 已寄送 → 已檢視 → 已簽回／已拒絕／已過期；任何未完成的狀態都可能變成已作廢。
+ * 「草稿已建立」表示連結已產生、Gmail 草稿已建立，但還沒寄出：連結還不能簽。
+ * 「已寄送」表示草稿已寄出：選單或客戶開頁時偵測到草稿已寄出，或老闆按「標記已寄出」。期限從寄出日起算 10 個工作天
+ * （跳過週末與「設定」分頁「國定假日」欄的日期）。Claude 直接寫入的「已寄送」列照舊有效。
+ * 寄送中：建立草稿前先寫入，草稿建好才改草稿已建立；執行中斷時留在這個狀態，下次改為寄送失敗，不會自動重建。
  *
  * 安全規則：
  * - 快照：產生連結時把報價、案件、PDF、金額、版本與收件人算成「快照雜湊」。開頁、下載、寄驗證碼、簽回時重算，不符就拒絕。
@@ -37,12 +39,21 @@ var SIGN_HEADERS = {
 };
 var SIGN_EVENT_HEADERS = ['事件ID', '簽署ID', '事件類型', '時間', '觸發者', '瀏覽器資訊', '備註'];
 var SIGN_STATUS = {
-  draft: '草稿', queued: '待寄送', sending: '寄送中', failed: '寄送失敗', sent: '已寄送', viewed: '已檢視',
+  draft: '草稿', queued: '待寄送', sending: '寄送中', failed: '寄送失敗', drafted: '草稿已建立', sent: '已寄送', viewed: '已檢視',
   signed: '已簽回', declined: '已拒絕', expired: '已過期', voided: '已作廢'
 };
+/** Signable links: the e-mail went out. */
 var OPEN_STATUSES = ['已寄送', '已檢視'];
+/** Links that exist and are not closed: open ones plus a draft not sent yet. A newer version voids all of them. */
+var LIVE_STATUSES = ['草稿已建立', '已寄送', '已檢視'];
 /** A row in one of these statuses (or with a token) has had a link issued to the client. */
-var ISSUED_STATUSES = ['已寄送', '已檢視', '已簽回', '已拒絕', '已過期'];
+var ISSUED_STATUSES = ['草稿已建立', '已寄送', '已檢視', '已簽回', '已拒絕', '已過期'];
+/** Statuses the void menu accepts: anything not finished. */
+var VOIDABLE_STATUSES = ['草稿', '待寄送', '寄送中', '寄送失敗', '草稿已建立', '已寄送', '已檢視'];
+/** 設定 column (header in row 1) listing holidays, one date per row; deadlines skip them. */
+var HOLIDAY_HEADER = '國定假日';
+var INVALID_EMAIL_REASON = '收件人Email 格式不對，請直接改『' + SIGN_HEADERS.recipientEmail + '』欄，再按選單';
+var REGENERATED_MARK = '（重新產生）';
 var SIGN_VALID_WORKDAYS = 10;
 var SIGN_MAX_SEND_ATTEMPTS = 3;
 var SIGN_IMAGE_MAX_BASE64 = 600000;
@@ -82,18 +93,44 @@ function headerIndex(headers, spec, sheetName) {
   return index;
 }
 
-/** yyyy-mm-dd after adding n working days (Mon–Fri) to an ISO date. */
-function addWorkingDays(iso, n) {
+/**
+ * yyyy-mm-dd after adding n working days to an ISO date. Weekends are skipped, and so is every date in holidays
+ * (an array of yyyy-mm-dd, e.g. from holidaysFromSettings); no holidays = weekends only.
+ */
+function addWorkingDays(iso, n, holidays) {
   // Public pages can call this by name: keep the loop bounded.
   if (!(n >= 0 && n <= 366)) throw new Error('工作天數超出範圍');
+  var off = {};
+  if (Array.isArray(holidays)) holidays.forEach(function (h) { var day = isoDay(h); if (day) off[day] = true; });
   var d = new Date(String(iso).slice(0, 10) + 'T00:00:00Z');
   var left = n;
-  while (left > 0) {
+  for (var steps = 0; left > 0; steps++) {
+    if (steps > 3660) throw new Error('工作天數超出範圍');
     d.setUTCDate(d.getUTCDate() + 1);
     var day = d.getUTCDay();
-    if (day !== 0 && day !== 6) left--;
+    if (day !== 0 && day !== 6 && !off[d.toISOString().slice(0, 10)]) left--;
   }
   return d.toISOString().slice(0, 10);
+}
+
+/** The 國定假日 dates (yyyy-mm-dd) from the 設定 sheet values: the column whose row-1 header is 國定假日. [] when absent. */
+function holidaysFromSettings(values) {
+  if (!values || !values.length) return [];
+  var c = (values[0] || []).map(function (h) { return String(h == null ? '' : h).trim(); }).indexOf(HOLIDAY_HEADER);
+  if (c < 0) return [];
+  var out = [];
+  for (var i = 1; i < values.length; i++) {
+    var day = isoDay(values[i][c]);
+    if (day && out.indexOf(day) < 0) out.push(day);
+  }
+  return out;
+}
+
+/** 到期日 once the e-mail actually went out: n working days from the send day, never earlier than the date the draft named. */
+function dueAfterSend(draftDue, sendDay, holidays) {
+  var due = addWorkingDays(sendDay, SIGN_VALID_WORKDAYS, holidays);
+  var before = isoDay(draftDue);
+  return before && before > due ? before : due;
 }
 
 /** yyyy-mm-dd from a Date, an ISO string or a sheet value like 5/20/2026; '' when it is not a date. */
@@ -145,7 +182,7 @@ function planSendQueue(headers, rows, today) {
     else if (!String(row[col.quoteId]).trim()) reason = '缺少報價ID';
     else if (!String(row[col.caseId]).trim()) reason = '缺少案件ID';
     else if (!String(row[col.sourceId]).trim()) reason = '缺少來源文件ID';
-    else if (!isEmail(row[col.recipientEmail])) reason = '收件人Email 格式不正確';
+    else if (!isEmail(row[col.recipientEmail])) reason = INVALID_EMAIL_REASON;
     if (reason) { plan.invalid.push({ index: i, reason: reason }); return; }
     plan.send.push(i);
   });
@@ -291,12 +328,15 @@ function versionBlockReason(signHeaders, signRows, index, quoteHeaders, quoteRow
   return { reason: problem, superseded: false, by: '' };
 }
 
-/** Open links replaced by a later one under the version rules. Returns [{index, by}]. Ambiguous rows are left alone. */
+/**
+ * Live links (open, or a draft not sent yet) replaced by a later one under the version rules. Returns [{index, by}].
+ * Ambiguous rows are left alone.
+ */
 function planSuperseded(signHeaders, signRows, quoteHeaders, quoteRows) {
   var col = headerIndex(signHeaders, SIGN_HEADERS, SIGN_SHEET);
   var out = [];
   signRows.forEach(function (row, i) {
-    if (OPEN_STATUSES.indexOf(String(row[col.status]).trim()) < 0) return;
+    if (LIVE_STATUSES.indexOf(String(row[col.status]).trim()) < 0) return;
     var v = versionBlockReason(signHeaders, signRows, i, quoteHeaders, quoteRows);
     if (v.superseded) out.push({ index: i, by: v.by });
   });
@@ -462,24 +502,30 @@ function signBlockReason(status) {
   status = String(status || '').trim();
   if (SIGNABLE_STATUSES.indexOf(status) >= 0) return '';
   if (status === SIGN_STATUS.voided) return '這個連結已作廢（通常是已寄出新版），請改標記最新版本的簽署ID。';
+  if (status === SIGN_STATUS.drafted) return '草稿還沒寄出。寄出後請先選這一列按「標記已寄出」，再標記已簽回。';
   return '狀態為「' + (status || '空白') + '」，報價尚未寄達客戶，不能標記已簽回。';
 }
 
 /**
- * The most recent earlier send for the same case (any status past 待寄送), or null.
- * Used to tell the client that a new e-mail replaces an earlier quote.
+ * The most recent earlier send for the same case (any status past 待寄送), or null. A draft not sent yet is not a send.
+ * Used to tell the client that a new e-mail replaces an earlier quote. sameQuote: the earlier e-mail carried the same
+ * quote (same 報價ID, so the same version): the new one is a 重新寄送, e.g. to a corrected recipient, not a replacement.
  */
 function previousSendFor(headers, rows, index) {
   var col = headerIndex(headers, SIGN_HEADERS, SIGN_SHEET);
   var caseId = String(rows[index][col.caseId]).trim();
   if (!caseId) return null;
+  var quoteId = String(rows[index][col.quoteId] || '').trim();
   var best = null;
   rows.forEach(function (row, i) {
     if (i === index || String(row[col.caseId]).trim() !== caseId) return;
     var status = String(row[col.status]).trim();
-    if (status === SIGN_STATUS.queued || status === SIGN_STATUS.draft || !row[col.sentAt]) return;
+    if (status === SIGN_STATUS.queued || status === SIGN_STATUS.draft || status === SIGN_STATUS.drafted || !row[col.sentAt]) return;
     var sent = isoDay(row[col.sentAt]);
-    if (!best || sent > best.sentDay) best = { id: String(row[col.id]).trim(), sentDay: sent, status: status };
+    if (!best || sent > best.sentDay) {
+      var otherQuote = String(row[col.quoteId] || '').trim();
+      best = { id: String(row[col.id]).trim(), sentDay: sent, status: status, sameQuote: !!quoteId && otherQuote === quoteId };
+    }
   });
   return best;
 }
@@ -526,6 +572,7 @@ function pageStateFor(status, due, today) {
   if (status === SIGN_STATUS.voided) return 'voided';
   if (status === SIGN_STATUS.declined) return 'declined';
   if (status === SIGN_STATUS.expired) return 'expired';
+  if (status === SIGN_STATUS.drafted) return 'notSent';
   if (OPEN_STATUSES.indexOf(status) < 0) return 'invalid';
   // A link must carry a readable expiry; without one it would stay signable for ever.
   if (!due) return 'invalid';
@@ -678,19 +725,32 @@ function formatTwd(value) {
   return isFinite(n) && String(value).trim() !== '' ? 'NT$ ' + Math.round(n).toLocaleString('en-US') : '';
 }
 
-/** Subject, plain text and HTML of the e-mail that carries the signing link. */
+/** Who receives the verification code, and what to do when someone else (e.g. a manager) signs. */
+var SIGN_CODE_NOTE = '簽回時，系統會寄一組 6 位數驗證碼到這個信箱，以確認簽署。' +
+  '如果由其他人簽署（例如主管），請收信後把驗證碼轉交給簽署人。';
+
+/**
+ * Subject, plain text and HTML of the e-mail that carries the signing link.
+ * info.replaces: day of an earlier e-mail with another version (更新版, 取代 wording). info.resend: day of an earlier
+ * e-mail with this same quote (重新寄送 wording, e.g. to a corrected recipient). info.regenerated: the draft is made
+ * again after an interrupted run; its subject is marked so the owner can tell it from the old draft.
+ */
 function buildSignEmail(info) {
-  var subject = '【' + COMPANY_NAME + '】報價單' + (info.replaces ? '更新版' : '') + '簽署：' + info.title;
+  var kind = info.replaces ? '更新版' : '';
+  var subject = '【' + COMPANY_NAME + '】報價單' + kind + '簽署' + (info.resend && !info.replaces ? '（重新寄送）' : '') + '：' +
+    info.title + (info.regenerated ? REGENERATED_MARK : '');
   var greet = info.recipientName ? info.recipientName + ' 您好：' : '您好：';
   var amount = formatTwd(info.gross);
-  var replaces = info.replaces ? '這份報價取代 ' + info.replaces + ' 寄出的版本，先前的確認連結已失效。' : '';
-  var verify = '簽回時，系統會寄一組 6 位數驗證碼到這個信箱，以確認是您本人簽署。';
+  var replaces = info.replaces ? '這份報價取代 ' + info.replaces + ' 寄出的版本，先前的確認連結已失效。'
+    : info.resend ? '這是 ' + info.resend + ' 寄出的同一份報價，內容沒有變更，重新寄送給您；請以這封信的連結為準，先前的連結已失效。' : '';
+  var verify = SIGN_CODE_NOTE;
+  var dueText = '連結有效期限至少到 ' + info.due + '（寄出後 ' + SIGN_VALID_WORKDAYS + ' 個工作天）。如有任何問題，直接回覆這封信即可。';
   var text = [
     greet, '',
     '附件是「' + info.title + '」報價單' + (amount ? '（含稅總計 ' + amount + '）' : '') + '。',
   ].concat(replaces ? [replaces] : []).concat([
     '請點以下連結確認報價內容：', info.link, verify, '',
-    '連結有效期限至 ' + info.due + '。如有任何問題，直接回覆這封信即可。', '',
+    dueText, '',
     COMPANY_NAME
   ]).join('\n');
   var html = '<p>' + escapeHtml(greet) + '</p>' +
@@ -698,9 +758,81 @@ function buildSignEmail(info) {
     (replaces ? '<p><b>' + escapeHtml(replaces) + '</b></p>' : '') +
     '<p><a href="' + escapeHtml(info.link) + '" style="display:inline-block;padding:10px 18px;background:#e8743b;color:#fff;border-radius:6px;text-decoration:none">開啟報價單簽署頁</a></p>' +
     '<p style="color:#666">' + escapeHtml(verify) + '</p>' +
-    '<p style="color:#666">連結有效期限至 ' + escapeHtml(info.due) + '。如有任何問題，直接回覆這封信即可。</p>' +
+    '<p style="color:#666">' + escapeHtml(dueText) + '</p>' +
     '<p>' + COMPANY_NAME + '</p>';
   return { subject: subject, text: text, html: html };
+}
+
+/** mailto: link of the page's 「有問題請回信」 button: to the address that sent the quote, subject naming the quote. */
+function replyMailto(email, title) {
+  var to = String(email || '').trim();
+  if (!isEmail(to)) return '';
+  return 'mailto:' + to + '?subject=' + encodeURIComponent('關於報價單「' + String(title || '').trim() + '」的問題');
+}
+
+/**
+ * Whether a draft went out, from what Gmail says about its message: {sent: true, date} once it is no longer a draft.
+ * msg is a GmailMessage or null (not found).
+ */
+function draftMessageState(msg) {
+  if (!msg) return { sent: false, found: false };
+  if (msg.isDraft()) return { sent: false, found: true };
+  return { sent: true, found: true, date: msg.getDate() };
+}
+
+/** The Gmail message id the latest 建立草稿 event of signId recorded ('郵件ID …' in its note), or ''. */
+function draftMessageIdFromEvents(eventRows, signId) {
+  var id = '';
+  (eventRows || []).forEach(function (r) {
+    if (String(r[1]).trim() !== signId || String(r[2]).trim() !== '建立草稿') return;
+    var m = /郵件ID ([A-Za-z0-9_-]+)/.exec(String(r[6] || ''));
+    id = m ? m[1] : '';
+  });
+  return id;
+}
+
+/**
+ * Whether the next draft of signId is made again after an interrupted run: the owner chose 重新建立 for an interrupted
+ * row (event 重新寄送 noted 中斷) and no draft was made since. Events are read in the order they were appended.
+ */
+function isRegeneratedDraft(eventRows, signId) {
+  var pending = false;
+  (eventRows || []).forEach(function (r) {
+    if (String(r[1]).trim() !== signId) return;
+    var type = String(r[2]).trim();
+    if (type === '重新寄送' && /中斷/.test(String(r[6] || ''))) pending = true;
+    if (type === '建立草稿') pending = false;
+  });
+  return pending;
+}
+
+/**
+ * The owner's message at the end of the draft run. r: {done, failed, interrupted, regenerated, sentNow, staleDrafts}.
+ * Rows that turned 寄送失敗 because the last run stopped half-way are named, with what to do next.
+ */
+function draftRunMessage(r) {
+  var parts = ['已建立 ' + (r.done || 0) + ' 份草稿'];
+  if (r.failed) parts.push(r.failed + ' 份未完成（見「簽署」備註）');
+  if (r.interrupted) parts.push(r.interrupted + ' 份寄送中斷，請先查 Gmail 草稿匣，再用『重新處理寄送失敗的報價』');
+  if (r.sentNow) parts.push(r.sentNow + ' 份草稿已寄出，狀態改為已寄送');
+  var text = parts.join('；') + '。';
+  if (r.regenerated) {
+    text += '其中 ' + r.regenerated + ' 份是重新產生的草稿，主旨有「' + REGENERATED_MARK + '」：請到 Gmail 草稿匣刪除同主旨、沒有「' +
+      REGENERATED_MARK + '」的舊草稿，舊草稿的連結已經不能用。';
+  }
+  if (r.staleDrafts) text += r.staleDrafts + ' 份還沒寄出的舊草稿已被新版取代，連結不能用，請到 Gmail 草稿匣刪除。';
+  if (r.done) text += '請到 Gmail 草稿匣確認後寄出；寄出後再按一次這個選單，狀態會改為已寄送，也可以選那一列按「標記已寄出」。';
+  return text;
+}
+
+/**
+ * '' when the active selection is one data row of 簽署, else what to tell the owner.
+ * sheetName: the active sheet; row: first selected row (1-based); numRows: rows selected; lastRow: last row of the sheet.
+ */
+function selectionProblem(sheetName, row, numRows, lastRow) {
+  if (sheetName !== SIGN_SHEET || !(row >= 2) || row > lastRow) return '請先到「' + SIGN_SHEET + '」分頁，點選要處理的那一列（第 2 列以下），再按選單。';
+  if (numRows > 1) return '一次只能處理一列，請只點選一列再按選單。';
+  return '';
 }
 
 // ---------- Apps Script runtime ----------
@@ -710,9 +842,10 @@ function addSigningMenu_(menu) {
   return menu.addSeparator()
     .addItem('安裝報價簽署（建立分頁、移除舊排程）', 'installSigning')
     .addItem('建立待寄送報價的 Gmail 草稿', 'createSignDrafts')
-    .addItem('重新處理寄送失敗的報價…', 'retrySendFromMenu')
-    .addItem('標記報價已簽回…', 'markSignedFromMenu')
-    .addItem('作廢簽署連結…', 'voidSignatureFromMenu');
+    .addItem('標記已寄出（先點選該列）', 'markSentFromMenu')
+    .addItem('重新處理寄送失敗的報價（先點選該列）', 'retrySendFromMenu')
+    .addItem('標記報價已簽回（先點選該列）', 'markSignedFromMenu')
+    .addItem('作廢簽署連結（先點選該列）', 'voidSignatureFromMenu');
 }
 
 /** Handlers of the old automatic send. installSigning removes their triggers: nothing mails a client on a schedule. */
@@ -776,6 +909,12 @@ function settingValue_(key) {
   var values = sheet.getDataRange().getValues();
   for (var i = 1; i < values.length; i++) if (String(values[i][0]).trim() === key) return String(values[i][1] || '').trim();
   return '';
+}
+
+/** 國定假日 dates from the 設定 sheet; [] when there is no such column. */
+function holidays_(ss) {
+  var sheet = (ss || book_()).getSheetByName(SETTINGS_SHEET);
+  return sheet ? holidaysFromSettings(sheet.getDataRange().getValues()) : [];
 }
 
 function withSignLock_(fn) {
@@ -928,17 +1067,92 @@ function checkSnapshot_(ss, row, col, quote) {
   return { reason: reason, file: file, blob: blob, pdfSha: pdfSha };
 }
 
-/** Voids every open link that a later one replaces under the version rules. */
+/** Voids every live link that a later one replaces under the version rules. Returns [{index, from}] (from = old status). */
 function applySuperseded_(ss, table, quotes) {
   var col = table.col;
   var q = quotes || quoteTable_(ss);
   var counts = signIdCounts(table.headers, table.rows);
+  var out = [];
   planSuperseded(table.headers, table.rows, q.headers, q.rows).forEach(function (v) {
     if (counts[String(table.rows[v.index][col.id]).trim()] > 1) return;
+    out.push({ index: v.index, from: String(table.rows[v.index][col.status]).trim() });
     table.rows[v.index][col.status] = SIGN_STATUS.voided;
     writeSignRow_(table, v.index);
     logSignEvent_(ss, table.rows[v.index][col.id], '作廢', 'system', '', '已有較新的報價 ' + v.by);
   });
+  return out;
+}
+
+/** Whether a plain-text body carries the signing link whose token hashes to tokenHash. */
+function bodyCarriesToken(body, tokenHash, hashFn) {
+  var re = /[?&]t=([0-9a-f]{64})/g, m;
+  while ((m = re.exec(String(body || '')))) if (hashFn(m[1]) === tokenHash) return true;
+  return false;
+}
+
+/**
+ * Fallback when the draft's message cannot be read by its id (an interrupted run never recorded it, or Gmail gave the
+ * sent message another id): a message in Sent, not a draft, whose body carries this link. Scans recent threads only.
+ */
+function findSentLink_(tokenHash, sinceDay) {
+  if (!tokenHash) return { sent: false, found: false };
+  try {
+    var after = sinceDay ? ' after:' + addCalendarDays_(sinceDay, -1).replace(/-/g, '/') : '';
+    var threads = GmailApp.search('in:sent' + after, 0, 50);
+    for (var t = 0; t < threads.length; t++) {
+      var msgs = threads[t].getMessages();
+      for (var k = 0; k < msgs.length; k++) {
+        if (msgs[k].isDraft()) continue;
+        if (bodyCarriesToken(msgs[k].getPlainBody(), tokenHash, sha256Text_)) return { sent: true, found: true, date: msgs[k].getDate() };
+      }
+    }
+  } catch (e) {
+    console.log('findSentLink_: ' + e.message);
+  }
+  return { sent: false, found: false };
+}
+
+function addCalendarDays_(iso, n) {
+  var d = new Date(String(iso).slice(0, 10) + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * The e-mail of a 草稿已建立 row went out on `when`: the row becomes 已寄送 and its 10 working days start from that day.
+ * how is written in the 簽署事件 note.
+ */
+function markRowSent_(ss, table, i, when, actor, how) {
+  var col = table.col, row = table.rows[i];
+  var at = when && typeof when.getTime === 'function' && !isNaN(when.getTime()) ? when : new Date();
+  var day = isoDay(at) || todayIso_();
+  var due = dueAfterSend(row[col.dueDate], day, holidays_(ss));
+  row[col.status] = SIGN_STATUS.sent;
+  row[col.sentAt] = at;
+  row[col.dueDate] = due;
+  writeSignRow_(table, i);
+  logSignEvent_(ss, row[col.id], '已寄出', actor || 'system', '', how + '，寄出日 ' + day + '，期限到 ' + due);
+}
+
+/** For a 草稿已建立 row: asks Gmail whether the draft went out, and marks the row 已寄送 if it did. Returns true then. */
+function detectDraftSent_(ss, table, i, events) {
+  var col = table.col, row = table.rows[i];
+  if (String(row[col.status]).trim() !== SIGN_STATUS.drafted) return false;
+  // A duplicated 簽署ID could pick up the other row's draft.
+  if (signIdCounts(table.headers, table.rows)[String(row[col.id]).trim()] > 1) return false;
+  var msgId = draftMessageIdFromEvents(events, String(row[col.id]).trim());
+  var state = { sent: false, found: false };
+  if (msgId) {
+    try { state = draftMessageState(GmailApp.getMessageById(msgId)); } catch (e) { state = { sent: false, found: false }; }
+  }
+  var via = '偵測到草稿已寄出';
+  if (!state.found) {
+    state = findSentLink_(String(row[col.tokenHash] || '').trim(), isoDay(row[col.sentAt]));
+    via = '在寄件備份找到這封信';
+  }
+  if (!state.sent) return false;
+  markRowSent_(ss, table, i, state.date, 'system', via);
+  return true;
 }
 
 /**
@@ -955,6 +1169,8 @@ function signState_(ss, token) {
   if (sameToken > 1) return { state: 'blocked', index: i, reason: 'token雜湊 重複', ss: ss, table: table, col: table.col, row: table.rows[i], signId: String(table.rows[i][table.col.id]).trim() };
   var events = eventRows_(ss);
   syncStatusesFromEvents_(ss, table, events);
+  // A link whose draft was not known to be sent: ask Gmail first, so a client who got the e-mail can sign at once.
+  detectDraftSent_(ss, table, i, events);
   var quotes = quoteTable_(ss);
   applySuperseded_(ss, table, quotes);
   var row = table.rows[i];
@@ -988,6 +1204,7 @@ function signState_(ss, token) {
 /**
  * Menu: for each 待寄送 row, seal the snapshot, make the link and put the e-mail with the PDF in the owner's Gmail
  * drafts. The owner reads and sends each draft. Nothing is sent from here, and there is no trigger for this.
+ * A new draft's row is 草稿已建立; this run also checks earlier drafts and marks those that went out 已寄送.
  */
 function createSignDrafts(e) {
   if (e && e.triggerUid) throw new Error('建立草稿只能從試算表選單執行。');
@@ -996,18 +1213,22 @@ function createSignDrafts(e) {
     var ss = book_();
     var table = signTable_(ss);
     var col = table.col, today = todayIso_();
-    syncStatusesFromEvents_(ss, table, eventRows_(ss));
+    var events = eventRows_(ss);
+    syncStatusesFromEvents_(ss, table, events);
+    var r = { done: 0, failed: 0, interrupted: 0, regenerated: 0, sentNow: 0, staleDrafts: 0 };
+    table.rows.forEach(function (row, i) { if (detectDraftSent_(ss, table, i, events)) r.sentNow++; });
     var plan = planSendQueue(table.headers, table.rows, today);
-    var done = 0, failed = 0;
+    var countStale = function (voided) { voided.forEach(function (v) { if (v.from === SIGN_STATUS.drafted) r.staleDrafts++; }); };
     plan.invalid.forEach(function (p) {
       var row = table.rows[p.index];
-      failed++;
+      r.failed++;
       if (String(row[col.notes]).indexOf(p.reason) >= 0) return;
       row[col.notes] = (String(row[col.notes] || '') + ' 無法建立草稿：' + p.reason).trim();
       writeSignRow_(table, p.index);
     });
     plan.interrupted.forEach(function (i) {
       var row = table.rows[i];
+      r.interrupted++;
       row[col.status] = SIGN_STATUS.failed; // token雜湊 and 到期日 stay: the draft may exist
       row[col.notes] = (clearSendFailureNote(row[col.notes]) + ' ｜寄送中斷：請到 Gmail 草稿匣確認草稿是否已建立，再決定是否重新處理').replace(/^ ｜/, '');
       writeSignRow_(table, i);
@@ -1019,15 +1240,18 @@ function createSignDrafts(e) {
       logSignEvent_(ss, table.rows[i][col.id], '過期', 'system', '', '');
     });
     var quotes = quoteTable_(ss);
-    applySuperseded_(ss, table, quotes);
-    if (!plan.send.length) return { done: done, failed: failed };
+    countStale(applySuperseded_(ss, table, quotes));
+    if (!plan.send.length) return r;
     var url = webAppUrl_();
     if (!url) throw new Error('尚未設定 sign_webapp_url：請先部署網頁應用程式，並把網址填入「設定」分頁。');
     var files = documentFileIds_(ss);
+    var holidays = holidays_(ss);
     plan.send.forEach(function (i) {
       var row = table.rows[i];
       var signId = String(row[col.id]).trim();
       var before = row.slice();
+      var regenerated = isRegeneratedDraft(events, signId);
+      var messageId = '';
       try {
         var fileId = files[String(row[col.sourceId]).trim()];
         if (!fileId) throw new Error('「文件」分頁找不到來源文件 ' + row[col.sourceId] + ' 的連結');
@@ -1042,7 +1266,8 @@ function createSignDrafts(e) {
         // Signing back needs the case row; without it the client could open the link but never sign.
         if (!caseRowExists_(ss, quote.caseId)) throw permanent_('「案件商機」找不到案件 ' + quote.caseId);
         var token = newToken_();
-        var due = addWorkingDays(today, SIGN_VALID_WORKDAYS);
+        // Provisional: the e-mail names it as the earliest expiry; the real one counts from the day the draft is sent.
+        var due = addWorkingDays(today, SIGN_VALID_WORKDAYS, holidays);
         row[col.sha256] = pdfSha;
         row[col.tokenHash] = sha256Text_(token);
         row[col.dueDate] = due;
@@ -1057,7 +1282,10 @@ function createSignDrafts(e) {
         var v = versionBlockReason(table.headers, table.rows, i, quotes.headers, quotes.rows);
         if (v.reason) throw permanent_(v.reason);
         var prev = previousSendFor(table.headers, table.rows, i);
-        var mail = buildSignEmail({ title: quote.title, gross: quote.gross, recipientName: row[col.recipientName], link: url + '?t=' + token, due: due, replaces: prev ? prev.sentDay : '' });
+        var mail = buildSignEmail({
+          title: quote.title, gross: quote.gross, recipientName: row[col.recipientName], link: url + '?t=' + token, due: due,
+          replaces: prev && !prev.sameQuote ? prev.sentDay : '', resend: prev && prev.sameQuote ? prev.sentDay : '', regenerated: regenerated
+        });
         var options = { htmlBody: mail.html, attachments: [blob.setName(quote.title + '.pdf')], name: COMPANY_NAME };
         if (String(row[col.cc] || '').trim()) options.cc = String(row[col.cc]).trim();
         // Record 寄送中 before the draft is made: if this run dies after Gmail saved it, the next run stops
@@ -1065,7 +1293,9 @@ function createSignDrafts(e) {
         row[col.status] = SIGN_STATUS.sending;
         writeSignRow_(table, i);
         SpreadsheetApp.flush();
-        GmailApp.createDraft(String(row[col.recipientEmail]).trim(), mail.subject, mail.text, options);
+        var draft = GmailApp.createDraft(String(row[col.recipientEmail]).trim(), mail.subject, mail.text, options);
+        // Kept in the 建立草稿 event, so a later run can ask Gmail whether this draft went out.
+        try { messageId = String(draft.getMessage().getId() || ''); } catch (idErr) { messageId = ''; }
       } catch (err) {
         var failure = sendFailureNote(before[col.notes], err.message, SIGN_MAX_SEND_ATTEMPTS);
         table.rows[i] = before;
@@ -1074,22 +1304,27 @@ function createSignDrafts(e) {
         row[col.notes] = failure.notes;
         writeSignRow_(table, i);
         logSignEvent_(ss, signId, '寄送失敗', 'system', '', '第 ' + failure.attempts + ' 次：' + err.message);
-        failed++;
+        r.failed++;
         return;
       }
-      // The draft exists and its link is live. Nothing below may put the row back in the queue.
-      row[col.status] = SIGN_STATUS.sent;
+      // The draft exists with its link. Nothing below may put the row back in the queue. The link is not signable
+      // until the draft is sent (草稿已建立 -> 已寄送).
+      row[col.status] = SIGN_STATUS.drafted;
       row[col.reminders] = 0;
       row[col.notes] = clearSendFailureNote(row[col.notes]);
       writeSignRow_(table, i);
-      logSignEvent_(ss, signId, '建立草稿', Session.getEffectiveUser().getEmail(), '', '草稿收件人 ' + row[col.recipientEmail]);
-      done++;
+      logSignEvent_(ss, signId, '建立草稿', Session.getEffectiveUser().getEmail(), '',
+        '草稿收件人 ' + row[col.recipientEmail] + (regenerated ? '，中斷後重新產生' : '') + (messageId ? '｜郵件ID ' + messageId : ''));
+      events.push(['', signId, '建立草稿', new Date(), 'system', '', messageId ? '郵件ID ' + messageId : '']);
+      r.done++;
+      if (regenerated) r.regenerated++;
     });
-    applySuperseded_(ss, table, quotes);
-    return { done: done, failed: failed };
+    countStale(applySuperseded_(ss, table, quotes));
+    return r;
   });
-  book_().toast('已建立 ' + report.done + ' 份草稿' + (report.failed ? '，' + report.failed + ' 份未完成（見「簽署」備註）' : '') +
-    '。請到 Gmail 草稿匣確認後寄出。', '沃克思報價簽署', 10);
+  var message = draftRunMessage(report);
+  if (report.interrupted || report.regenerated || report.staleDrafts) SpreadsheetApp.getUi().alert(message);
+  else book_().toast(message, '沃克思報價簽署', 15);
   return report;
 }
 
@@ -1127,10 +1362,16 @@ function openSignature_(token) {
     writeSignRow_(c.table, c.index);
     logSignEvent_(ss, c.signId, '檢視', '連結開啟者（未驗證）', '', '');
   }
-  if (c.state !== 'open') return { state: c.state };
+  // The 有問題請回信 button writes to the account that sent the quote (the drafts are made in the owner's Gmail).
+  var sender = '';
+  try { sender = Session.getEffectiveUser().getEmail() || ''; } catch (e) { sender = ''; }
+  if (c.state !== 'open') {
+    var known = c.quote || quoteInfo_(ss, String(row[col.quoteId]).trim());
+    return { state: c.state, replyTo: replyMailto(sender, known ? known.title : '') };
+  }
   return {
     state: 'open', title: c.quote.title, date: c.quote.date, gross: c.quote.gross, due: isoDay(row[col.dueDate]),
-    recipientName: row[col.recipientName], maskedEmail: maskEmail(row[col.recipientEmail])
+    recipientName: row[col.recipientName], maskedEmail: maskEmail(row[col.recipientEmail]), replyTo: replyMailto(sender, c.quote.title)
   };
 }
 
@@ -1208,8 +1449,10 @@ function signPageHtml_(view, token) {
     expired: '這個連結已過期。如仍需要這份報價，請回覆原信件與我們聯絡。',
     declined: '您已婉拒這份報價。如有變更，請回覆原信件與我們聯絡。',
     signed: '這份報價已完成簽回，謝謝您。',
+    notSent: '這份報價還沒有正式寄出，暫時不能簽署。如果您已收到報價信，請按下方按鈕回信告訴我們。',
     blocked: BLOCKED_MESSAGE
   };
+  var reply = view.replyTo ? '<a class="btn reply" href="' + escapeHtml(view.replyTo) + '">有問題請回信</a>' : '';
   var css = 'body{font-family:-apple-system,"Microsoft JhengHei","PingFang TC",sans-serif;margin:0;background:#f6f6f4;color:#222}' +
     '.card{max-width:560px;margin:24px auto;background:#fff;border-radius:10px;padding:24px 20px;box-shadow:0 1px 3px rgba(0,0,0,.08)}' +
     'h1{font-size:20px;margin:0 0 4px}.muted{color:#666;font-size:14px}table{width:100%;border-collapse:collapse;margin:16px 0}' +
@@ -1220,16 +1463,17 @@ function signPageHtml_(view, token) {
     'input:not([type=checkbox]){display:block;width:100%;box-sizing:border-box;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:6px;margin-top:4px}' +
     'canvas{display:block;width:100%;height:180px;border:1px dashed #999;border-radius:6px;background:#fff;touch-action:none;margin-top:4px}' +
     '.ck{display:flex;gap:8px;align-items:flex-start;margin:14px 0}.ghost{background:#fff;color:#e8743b;border:1px solid #e8743b}' +
-    '.btn{display:block;text-align:center;background:#e8743b;color:#fff;border-radius:6px;padding:12px 18px;text-decoration:none}.err{color:#b3261e;font-size:14px;margin-top:8px;min-height:1em}button:disabled{opacity:.6}';
+    '.btn{display:block;text-align:center;background:#e8743b;color:#fff;border-radius:6px;padding:12px 18px;text-decoration:none}' +
+    '.reply{margin-top:12px;background:#fff;color:#b5541f;border:2px solid #e8743b;font-weight:bold}.err{color:#b3261e;font-size:14px;margin-top:8px;min-height:1em}button:disabled{opacity:.6}';
   var body;
   if (view.state !== 'open') {
-    body = '<h1>報價單確認</h1><p>' + escapeHtml(messages[view.state] || messages.invalid) + '</p>';
+    body = '<h1>報價單確認</h1><p>' + escapeHtml(messages[view.state] || messages.invalid) + '</p>' + reply;
   } else {
     body = '<h1>' + escapeHtml(view.title) + '</h1><div class="muted">' + COMPANY_NAME + '</div>' +
       '<table><tr><td>報價日</td><td>' + escapeHtml(view.date) + '</td></tr>' +
       '<tr><td>含稅總計</td><td><b>' + escapeHtml(formatTwd(view.gross)) + '</b></td></tr>' +
       '<tr><td>有效期限</td><td>' + escapeHtml(view.due) + '</td></tr></table>' +
-      '<button id="dl" class="ghost" onclick="dl()">下載報價單 PDF</button>' +
+      '<button id="dl" class="ghost" onclick="dl()">下載報價單 PDF</button>' + reply +
       '<h2>線上簽回</h2>' +
       '<label>簽署人姓名<input id="nm" maxlength="60" autocomplete="name"></label>' +
       '<label>職稱（選填）<input id="tt" maxlength="60" autocomplete="organization-title"></label>' +
@@ -1237,11 +1481,12 @@ function signPageHtml_(view, token) {
       '<canvas id="pad"></canvas>' +
       '<div style="text-align:right"><a href="#" onclick="clearPad();return false" class="muted">清除重簽</a></div>' +
       '<label class="ck"><input type="checkbox" id="ok"> 我已閱讀報價單內容，並同意以此電子簽名確認本報價。</label>' +
-      '<div class="muted">為確認是本人簽署，請按下方按鈕，驗證碼會寄到 ' + escapeHtml(view.maskedEmail) + '。</div>' +
+      '<div class="muted">為確認簽署，請按下方按鈕，驗證碼會寄到報價信的收件人信箱 ' + escapeHtml(view.maskedEmail) + '。' +
+      '如果由其他人簽署（例如主管），請收件人收信後把驗證碼轉交給簽署人。</div>' +
       '<button id="sc" class="ghost" style="margin-top:8px" onclick="sendCode()">寄送驗證碼</button>' +
       '<label>驗證碼（6 位數）<input id="cd" maxlength="6" inputmode="numeric" autocomplete="one-time-code"></label>' +
       '<button id="go" style="margin-top:16px" onclick="send()">確認簽回</button><div id="msg" class="err"></div>' +
-      '<div class="note">送出後可下載簽回證明留存。如有問題，直接回覆寄給您的信件即可。</div>' +
+      '<div class="note">送出後可下載簽回證明留存。如有問題，請按上方「有問題請回信」，或直接回覆寄給您的信件。</div>' +
       '<script>var T=' + JSON.stringify(token) + ';' + SIGN_PAGE_SCRIPT + '</script>';
   }
   return '<!doctype html><html><head><meta charset="utf-8"><style>' + css + '</style></head><body><div class="card">' + body + '</div></body></html>';
@@ -1433,26 +1678,73 @@ function submitSignature(token, payload) {
   });
 }
 
-/** Menu: mark a quote signed (client replied by e-mail). Writes the case fields by the same rules as the page. */
+/**
+ * The 簽署 row the owner selected, for the row menus: {signId, index, label} or {error}. label names the quote, case,
+ * recipient and status for the confirmation dialog.
+ */
+function selectedSignRow_(ss) {
+  var range = null;
+  try { range = ss.getActiveRange(); } catch (e) { range = null; }
+  var sheet = range ? range.getSheet() : null;
+  var problem = selectionProblem(sheet ? sheet.getName() : '', range ? range.getRow() : 0, range ? range.getNumRows() : 0, sheet ? sheet.getLastRow() : 0);
+  if (problem) return { error: problem };
+  var table = signTable_(ss);
+  var col = table.col;
+  var index = range.getRow() - 2;
+  var row = table.rows[index];
+  var signId = row ? String(row[col.id]).trim() : '';
+  if (!signId) return { error: '這一列沒有簽署ID，請點選有資料的列。' };
+  var quoteId = String(row[col.quoteId]).trim(), quote = null;
+  try { quote = quoteInfo_(ss, quoteId); } catch (e) { quote = null; }
+  var label = '報價：' + (quote && quote.title ? quote.title + '（' + quoteId + '）' : quoteId || '（空白）') +
+    '\n案件：' + (String(row[col.caseId]).trim() || '（空白）') + '\n收件人：' + String(row[col.recipientEmail]).trim() +
+    '\n目前狀態：' + (String(row[col.status]).trim() || '（空白）') + '\n簽署ID：' + signId;
+  return { signId: signId, index: index, label: label };
+}
+
+/** The index of the selected row if it still carries signId (the sheet may change while a dialog is open), else -1. */
+function selectedIndexIn_(table, sel) {
+  var row = table.rows[sel.index];
+  return row && String(row[table.col.id]).trim() === sel.signId ? sel.index : -1;
+}
+
+var SELECTION_CHANGED = '「簽署」分頁在確認期間有變動，請重新點選那一列後再按選單。';
+
+/** Shows the selection problem, or asks to confirm the action on the selected row. Returns the selection or null. */
+function confirmSelectedRow_(ui, title, question) {
+  var sel = selectedSignRow_(SpreadsheetApp.getActive());
+  if (sel.error) { ui.alert(sel.error); return null; }
+  return ui.alert(title, question + '\n\n' + sel.label, ui.ButtonSet.YES_NO) === ui.Button.YES ? sel : null;
+}
+
+/** Menu: mark a quote signed (client replied by e-mail) on the selected 簽署 row. Same rules as the page. */
 function markSignedFromMenu() {
   requireAdmin_();
   var ui = SpreadsheetApp.getUi();
-  var a = ui.prompt('標記報價已簽回', '輸入簽署ID（sig_ 開頭）：', ui.ButtonSet.OK_CANCEL);
-  if (a.getSelectedButton() !== ui.Button.OK) return;
+  var sel = confirmSelectedRow_(ui, '標記報價已簽回', '要把這份報價標記為已簽回嗎？');
+  if (!sel) return;
   var b = ui.prompt('簽回文件ID', '客戶簽回檔在「文件」分頁的文件ID（doc_ 開頭）。\n回信確認沒有附檔時，填原報價單的文件ID。', ui.ButtonSet.OK_CANCEL);
   if (b.getSelectedButton() !== ui.Button.OK) return;
-  var result = withSignLock_(function () { return markSigned_(a.getResponseText().trim(), b.getResponseText().trim(), Session.getActiveUser().getEmail() || 'owner'); });
+  var result = withSignLock_(function () { return markSigned_(sel.signId, b.getResponseText().trim(), Session.getActiveUser().getEmail() || 'owner', sel.index); });
   ui.alert(result);
 }
 
-function markSigned_(signId, docId, actor) {
+function markSigned_(signId, docId, actor, index) {
   var ss = SpreadsheetApp.getActive();
   var table = signTable_(ss);
   var col = table.col;
-  syncStatusesFromEvents_(ss, table, eventRows_(ss));
+  var events = eventRows_(ss);
+  syncStatusesFromEvents_(ss, table, events);
   var i = -1;
-  table.rows.forEach(function (r, k) { if (String(r[col.id]).trim() === signId) i = k; });
+  if (index !== undefined) {
+    i = selectedIndexIn_(table, { signId: signId, index: index });
+    if (i < 0) return SELECTION_CHANGED;
+  } else {
+    table.rows.forEach(function (r, k) { if (String(r[col.id]).trim() === signId) i = k; });
+  }
   if (i < 0) return '找不到簽署ID ' + signId;
+  // The client replied to the e-mail, so the draft most likely went out: let Gmail confirm it first.
+  detectDraftSent_(ss, table, i, events);
   if (!/^doc_/.test(docId)) return '簽回文件ID 須為 doc_ 開頭';
   if (signIdCounts(table.headers, table.rows)[signId] > 1) return signId + ' 未標記：簽署ID 重複，請先修正「簽署」分頁。';
   var row = table.rows[i];
@@ -1537,75 +1829,102 @@ function applySignedToCase_(ss, caseId, quoteId, day, docId) {
     (plan.conflicts.length ? '有 ' + plan.conflicts.length + ' 項與既有資料不同，已記在待核對事項。' : '');
 }
 
+/** Menu: void the link of the selected 簽署 row. */
 function voidSignatureFromMenu() {
   requireAdmin_();
   var ui = SpreadsheetApp.getUi();
-  var a = ui.prompt('作廢簽署連結', '輸入簽署ID（sig_ 開頭）：', ui.ButtonSet.OK_CANCEL);
-  if (a.getSelectedButton() !== ui.Button.OK) return;
-  var signId = a.getResponseText().trim();
+  var sel = confirmSelectedRow_(ui, '作廢簽署連結', '要作廢這份報價的簽署連結嗎？作廢後連結立即失效，之後也不能再改回。');
+  if (!sel) return;
+  var signId = sel.signId;
   var msg = withSignLock_(function () {
     var ss = SpreadsheetApp.getActive();
     var table = signTable_(ss);
     var col = table.col;
     syncStatusesFromEvents_(ss, table, eventRows_(ss));
-    for (var i = 0; i < table.rows.length; i++) {
-      if (String(table.rows[i][col.id]).trim() !== signId) continue;
-      var status = String(table.rows[i][col.status]).trim();
-      if ([SIGN_STATUS.queued, SIGN_STATUS.sending, SIGN_STATUS.failed, SIGN_STATUS.sent, SIGN_STATUS.viewed, SIGN_STATUS.draft].indexOf(status) < 0) return signId + ' 狀態為' + status + '，不能作廢。';
-      table.rows[i][col.status] = SIGN_STATUS.voided;
-      writeSignRow_(table, i);
-      logSignEvent_(ss, signId, '作廢', Session.getActiveUser().getEmail() || 'owner', '', '手動作廢');
-      return signId + ' 已作廢，連結立即失效，之後也不能再改回。';
-    }
-    return '找不到簽署ID ' + signId;
+    var i = selectedIndexIn_(table, sel);
+    if (i < 0) return SELECTION_CHANGED;
+    var status = String(table.rows[i][col.status]).trim();
+    if (VOIDABLE_STATUSES.indexOf(status) < 0) return signId + ' 狀態為' + status + '，不能作廢。';
+    table.rows[i][col.status] = SIGN_STATUS.voided;
+    writeSignRow_(table, i);
+    logSignEvent_(ss, signId, '作廢', Session.getActiveUser().getEmail() || 'owner', '', '手動作廢');
+    return signId + ' 已作廢，連結立即失效，之後也不能再改回。' +
+      (status === SIGN_STATUS.drafted ? '這份草稿還沒寄出，請到 Gmail 草稿匣刪除它。' : '');
   });
   ui.alert(msg);
 }
 
-/** Menu: put a 寄送失敗 row back in the queue, or confirm its draft already exists, after the owner checked why. */
+/** Menu: the owner sent the draft of the selected 草稿已建立 row: it becomes 已寄送 today, and the link can be signed. */
+function markSentFromMenu() {
+  requireAdmin_();
+  var ui = SpreadsheetApp.getUi();
+  var sel = confirmSelectedRow_(ui, '標記已寄出', '這份報價的 Gmail 草稿已經寄出了嗎？標記後連結就能簽署，期限從今天起算 ' + SIGN_VALID_WORKDAYS + ' 個工作天。');
+  if (!sel) return;
+  var msg = withSignLock_(function () { return markSent_(sel, Session.getActiveUser().getEmail() || 'owner'); });
+  ui.alert(msg);
+}
+
+function markSent_(sel, actor) {
+  var ss = SpreadsheetApp.getActive();
+  var table = signTable_(ss);
+  var col = table.col;
+  syncStatusesFromEvents_(ss, table, eventRows_(ss));
+  var i = selectedIndexIn_(table, sel);
+  if (i < 0) return SELECTION_CHANGED;
+  var status = String(table.rows[i][col.status]).trim();
+  if (status !== SIGN_STATUS.drafted) return sel.signId + ' 狀態為「' + (status || '空白') + '」，只有「' + SIGN_STATUS.drafted + '」的列需要標記已寄出。';
+  if (signIdCounts(table.headers, table.rows)[sel.signId] > 1) return sel.signId + ' 未標記：簽署ID 重複，請先修正「簽署」分頁。';
+  markRowSent_(ss, table, i, new Date(), actor, '老闆手動標記已寄出');
+  return sel.signId + ' 已標記為已寄送，連結可以簽署，期限到 ' + isoDay(table.rows[i][col.dueDate]) + '。';
+}
+
+/** Menu: put the selected 寄送失敗 row back in the queue, or confirm its draft already exists, after the owner checked why. */
 function retrySendFromMenu() {
   requireAdmin_();
   var ui = SpreadsheetApp.getUi();
-  var a = ui.prompt('重新處理寄送失敗的報價', '輸入簽署ID（sig_ 開頭）。\n若備註寫「寄送中斷」，請先到 Gmail 草稿匣確認草稿是否已建立，以免客戶收到兩個連結。', ui.ButtonSet.OK_CANCEL);
-  if (a.getSelectedButton() !== ui.Button.OK) return;
-  var signId = a.getResponseText().trim();
-  var choice = ui.alert('重新建立草稿？', '「是」：放回待寄送，之後重新建立草稿（舊連結作廢）。\n「否」：草稿其實已建立，只把狀態改為已寄送，草稿中的連結照常可用。', ui.ButtonSet.YES_NO_CANCEL);
+  var sel = selectedSignRow_(SpreadsheetApp.getActive());
+  if (sel.error) { ui.alert(sel.error); return; }
+  var choice = ui.alert('重新處理寄送失敗的報價',
+    sel.label + '\n\n若備註寫「寄送中斷」，請先到 Gmail 草稿匣確認草稿是否已建立，以免客戶收到兩個連結。\n\n' +
+    '「是」：放回待寄送，之後重新建立草稿（舊連結作廢，新草稿主旨會加「' + REGENERATED_MARK + '」）。\n' +
+    '「否」：草稿其實已建立，改為「' + SIGN_STATUS.drafted + '」，草稿寄出後連結就能簽。', ui.ButtonSet.YES_NO_CANCEL);
   if (choice !== ui.Button.YES && choice !== ui.Button.NO) return;
-  var alreadySent = choice === ui.Button.NO;
+  var alreadyDrafted = choice === ui.Button.NO;
+  var signId = sel.signId;
   var msg = withSignLock_(function () {
     var ss = SpreadsheetApp.getActive();
     var table = signTable_(ss);
     var col = table.col;
     syncStatusesFromEvents_(ss, table, eventRows_(ss));
-    for (var i = 0; i < table.rows.length; i++) {
-      if (String(table.rows[i][col.id]).trim() !== signId) continue;
-      var status = String(table.rows[i][col.status]).trim();
-      if (status !== SIGN_STATUS.failed) return signId + ' 狀態為' + status + '，不需要重新處理。';
-      var row = table.rows[i];
-      var notes = clearSendFailureNote(row[col.notes]).replace(/\s*｜?寄送中斷：[\s\S]*$/, '').trim();
-      var actor = Session.getActiveUser().getEmail() || 'owner';
-      if (alreadySent) {
-        if (!String(row[col.tokenHash] || '').trim() || !String(row[col.snapshot] || '').trim()) return signId + ' 沒有已產生的連結，無法標記為已寄送；請選擇重新建立。';
-        row[col.status] = SIGN_STATUS.sent;
-        row[col.reminders] = 0;
-        row[col.notes] = notes;
-        writeSignRow_(table, i);
-        logSignEvent_(ss, signId, '建立草稿', actor, '', '中斷後人工確認草稿已建立');
-        applySuperseded_(ss, table);
-        return signId + ' 已標記為已寄送，草稿中的連結有效。';
-      }
-      row[col.status] = SIGN_STATUS.queued;
-      row[col.tokenHash] = '';
-      row[col.dueDate] = '';
-      row[col.sentAt] = '';
-      row[col.snapshot] = '';
-      // 版本紀錄 stays: the interrupted draft may have reached the client, so its version still closes older ones.
+    var i = selectedIndexIn_(table, sel);
+    if (i < 0) return SELECTION_CHANGED;
+    var status = String(table.rows[i][col.status]).trim();
+    if (status !== SIGN_STATUS.failed) return signId + ' 狀態為' + status + '，不需要重新處理。';
+    var row = table.rows[i];
+    var interrupted = /寄送中斷：/.test(String(row[col.notes] || ''));
+    var notes = clearSendFailureNote(row[col.notes]).replace(/\s*｜?寄送中斷：[\s\S]*$/, '').trim();
+    var actor = Session.getActiveUser().getEmail() || 'owner';
+    if (alreadyDrafted) {
+      if (!String(row[col.tokenHash] || '').trim() || !String(row[col.snapshot] || '').trim()) return signId + ' 沒有已產生的連結，無法改為草稿已建立；請選擇重新建立。';
+      row[col.status] = SIGN_STATUS.drafted;
+      row[col.reminders] = 0;
       row[col.notes] = notes;
       writeSignRow_(table, i);
-      logSignEvent_(ss, signId, '重新寄送', actor, '', '手動放回佇列');
-      return signId + ' 已放回待寄送，請按「建立待寄送報價的 Gmail 草稿」。';
+      logSignEvent_(ss, signId, '建立草稿', actor, '', '中斷後人工確認草稿已建立');
+      applySuperseded_(ss, table);
+      return signId + ' 已改為「' + SIGN_STATUS.drafted + '」。草稿寄出後，再按「建立待寄送報價的 Gmail 草稿」或選這一列按「標記已寄出」，連結就能簽。';
     }
-    return '找不到簽署ID ' + signId;
+    row[col.status] = SIGN_STATUS.queued;
+    row[col.tokenHash] = '';
+    row[col.dueDate] = '';
+    row[col.sentAt] = '';
+    row[col.snapshot] = '';
+    // 版本紀錄 stays: the interrupted draft may have reached the client, so its version still closes older ones.
+    row[col.notes] = notes;
+    writeSignRow_(table, i);
+    logSignEvent_(ss, signId, '重新寄送', actor, '', interrupted ? '中斷後手動放回佇列，重新產生草稿' : '手動放回佇列');
+    return signId + ' 已放回待寄送，請按「建立待寄送報價的 Gmail 草稿」。' +
+      (interrupted ? '新草稿主旨會加「' + REGENERATED_MARK + '」；之後請到 Gmail 草稿匣刪除同主旨的舊草稿，舊草稿的連結已經不能用。' : '');
   });
   ui.alert(msg);
 }
