@@ -221,6 +221,19 @@
         "sourceUrl": "原件連結",
         "notes": "備註"
       }
+    },
+    "signatures": {
+      "sheet": "簽署",
+      "columns": {
+        "id": "簽署ID",
+        "quoteId": "報價ID",
+        "caseId": "案件ID",
+        "status": "簽署狀態",
+        "sentAt": "寄送時間",
+        "dueDate": "到期日",
+        "viewedAt": "檢視時間",
+        "signedAt": "簽回時間"
+      }
     }
   },
   "enums": {
@@ -280,7 +293,10 @@
     "date",
     "dueDate",
     "completedDate",
-    "plannedDate"
+    "plannedDate",
+    "sentAt",
+    "viewedAt",
+    "signedAt"
   ],
   "numbers": [
     "paymentDays",
@@ -320,6 +336,10 @@
     "documents",
     "settings",
     "subcontracts",
-    "quoteItems"
+    "quoteItems",
+    "signatures"
+  ],
+  "headerMatched": [
+    "signatures"
   ]
 }

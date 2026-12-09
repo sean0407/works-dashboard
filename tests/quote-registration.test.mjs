@@ -61,12 +61,14 @@ test('a registered 待寄送 row passes the draft menu: one draft, link sealed, 
  assert.equal(rt.log.sent.length,0,'nothing is mailed');
  assert.equal(rt.log.drafts[0].to,'buyer@example.com');
  const row=signRow(rt,q.signId);
- assert.equal(row['簽署狀態'],'已寄送',row['備註']);
+ assert.equal(row['簽署狀態'],'草稿已建立',row['備註']);
  assert.equal(row['原檔SHA256'],sha(q.bytes));
  assert.match(row['快照雜湊'],/^[0-9a-f]{64}$/);
  assert.equal(row['版本紀錄'],q.record,'the record written at registration is the one the script computes');
  const token=/[?&]t=([0-9a-f]{64})/.exec(rt.log.drafts[0].body)[1];
- assert.equal(rt.ctx.signState_(rt.ss,token).state,'open','the link can be signed');
+ assert.equal(rt.ctx.signState_(rt.ss,token).state,'notSent','not signable before the draft is sent');
+ rt.sendDrafts();
+ assert.equal(rt.ctx.signState_(rt.ss,token).state,'open','the link can be signed once the draft went out');
 });
 
 test('the hourly import does not register the uploaded PDF a second time',()=>{
@@ -79,17 +81,22 @@ test('the hourly import does not register the uploaded PDF a second time',()=>{
 });
 
 test('a registered V2 closes V1 at once (the row counts as issued) and gets its own draft',()=>{
- const rt=world();
- register(rt,{n:1,version:'V1'});
- rt.ctx.createSignDrafts();
- const t1=/[?&]t=([0-9a-f]{64})/.exec(rt.log.drafts[0].body)[1];
- register(rt,{n:2,version:'V2'});
- assert.equal(rt.ctx.signState_(rt.ss,t1).state,'voided','V1 is voided as soon as V2 is registered, before its draft exists');
- rt.ctx.createSignDrafts();
- assert.equal(rt.log.drafts.length,2);
- assert.match(rt.log.drafts[1].subject,/更新版/);
- assert.equal(signRow(rt,'sig_'+'1'.padStart(16,'0'))['簽署狀態'],'已作廢');
- assert.equal(signRow(rt,'sig_'+'2'.padStart(16,'0'))['簽署狀態'],'已寄送');
+ for(const v1Sent of [true,false]){
+  const rt=world();
+  register(rt,{n:1,version:'V1'});
+  rt.ctx.createSignDrafts();
+  if(v1Sent){rt.sendDrafts();rt.ctx.createSignDrafts();}
+  const t1=/[?&]t=([0-9a-f]{64})/.exec(rt.log.drafts[0].body)[1];
+  register(rt,{n:2,version:'V2'});
+  assert.equal(rt.ctx.signState_(rt.ss,t1).state,'voided','V1 is voided as soon as V2 is registered, before its draft exists');
+  rt.ctx.createSignDrafts();
+  assert.equal(rt.log.drafts.length,2);
+  // Only a V1 e-mail the client really got is "replaced"; a V1 draft voided before it went out is not mentioned.
+  if(v1Sent)assert.match(rt.log.drafts[1].subject,/更新版/);
+  else assert.doesNotMatch(rt.log.drafts[1].body,/取代/);
+  assert.equal(signRow(rt,'sig_'+'1'.padStart(16,'0'))['簽署狀態'],'已作廢');
+  assert.equal(signRow(rt,'sig_'+'2'.padStart(16,'0'))['簽署狀態'],'草稿已建立');
+ }
 });
 
 test('a 互補 quote is its own group: its version record uses quote|報價ID',()=>{
@@ -99,7 +106,7 @@ test('a 互補 quote is its own group: its version record uses quote|報價ID',(
  assert.equal(q.record,JSON.stringify({k:'quote|'+q.quoteId,v:1}));
  rt.ctx.createSignDrafts();
  assert.equal(rt.log.drafts.length,2,'both quotes get a draft');
- assert.equal(signRow(rt,q.signId)['簽署狀態'],'已寄送');
+ assert.equal(signRow(rt,q.signId)['簽署狀態'],'草稿已建立');
 });
 
 test('a registration with the wrong case is refused for good: 寄送失敗, reason in 備註, no draft',()=>{
@@ -131,7 +138,7 @@ test('the menu refuses a quote whose case has no 案件商機 row; with the row 
  assert.equal(signRow(rt,q.signId)['簽署狀態'],'寄送失敗');
  assert.match(signRow(rt,q.signId)['備註'],/案件商機.*case_A799/);
  const ok=register(rt,{n:2,version:'V1'});
- rt.ctx.createSignDrafts();
+ rt.ctx.createSignDrafts();rt.sendDrafts();
  assert.equal(rt.log.drafts.length,1);
  const token=/[?&]t=([0-9a-f]{64})/.exec(rt.log.drafts[0].body)[1];
  rt.ctx.requestSignCode(token);
