@@ -126,3 +126,34 @@ test('a confirmed receipt not fully allocated to invoices is queued as 收款未
  assert.equal(found[0].caseId,'c');assert.match(found[0].description,/收款 part.*只分配 500.*還有 550 未分配/);
  assert.equal(found[1].caseId,undefined);assert.match(found[1].description,/收款 none.*尚未分配到任何發票/);
 });
+
+// ---- Review follow-ups ---------------------------------------------------------------------------------------------
+
+test('待簽回: an open link without a deadline is flagged, not waiting; a draft shows no sent date',()=>{
+ const cases=[{id:'c1',number:'A1',title:'甲案',clientId:'k'}];
+ const s=(id,status,o={})=>({id,quoteId:'q1',caseId:'c1',status,sentAt:'2026-11-01',dueDate:'2026-11-30',...o});
+ const v=signingView([s('nodue','已寄送',{dueDate:null}),s('viewed','已檢視',{dueDate:''}),s('ok','已寄送'),s('draft','草稿已建立')],cases,new Set(['c1']),[],'2026-11-15');
+ const ids=list=>list.map(r=>r.signId).sort();
+ assert.deepEqual(ids(v.waiting),['ok']);
+ assert.deepEqual(ids(v.expired),['nodue','viewed']);
+ for(const r of v.expired)assert.equal(r.reason,'沒有期限，連結無法簽');
+ assert.equal(v.waiting[0].reason,'');
+ assert.equal(v.draft[0].sentAt,null,'寄送時間 of a draft is when the draft was made');
+ assert.equal(v.waiting[0].sentAt,'2026-11-01');
+});
+
+test('預設付款天數 of 0, negative or not a whole number counts as unset',()=>{
+ const inv=o=>({id:'i',number:'AB1',caseId:'c',date:'2026-09-01',gross:1050,balance:null,paid:null,overdue:false,...o});
+ const v=receivableView(['k0','kneg','kfrac'].map(k=>inv({id:k,clientId:k})),'2026-10-15',
+  {clients:[{id:'k0',paymentDays:0},{id:'kneg',paymentDays:-5},{id:'kfrac',paymentDays:12.5}]});
+ for(const r of v.rows){assert.equal(r.termSource,'default',r.id);assert.equal(r.due,'2026-10-01',r.id);}
+});
+
+test('deals counted at their quote amount are counted for the overview note',()=>{
+ const a=run({quotes:[effectiveQuote({})]});
+ assert.equal(a.metrics.quoteBasedWonCount,1);
+ assert.equal(a.trends.find(p=>p.month==='2026-06').salesQuoteCount,1);
+ const billed=run({quotes:[effectiveQuote({})],invoices:[{id:'i',number:'AB1',caseId:'c',status:'有效',date:'2026-06-02',net:1000,tax:50,gross:1050}]});
+ assert.equal(billed.metrics.quoteBasedWonCount,0);
+ assert.equal(billed.trends.reduce((t,p)=>t+p.salesQuoteCount,0),0);
+});

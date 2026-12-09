@@ -84,18 +84,51 @@ test('D-02: the menu run sees the draft was sent; the deadline counts from the s
  assert.ok(page(rt,tokenOf(rt.log.drafts[0])).includes('<canvas'));
 });
 
-test('D-02: opening the link checks Gmail first; a sent message under a new id is found in Sent',()=>{
+test('D-02: opening the link checks the draft by its message id; the page never searches the mailbox',()=>{
  for(const newIdOnSend of [false,true]){
   const rt=world();
   rt.gmail.newIdOnSend=newIdOnSend;
+  let searches=0;const search=rt.ctx.GmailApp.search;rt.ctx.GmailApp.search=(...a)=>{searches++;return search(...a);};
   queue(rt,1);
   rt.ctx.createSignDrafts();
   rt.sendDrafts();
-  const html=page(rt,tokenOf(rt.log.drafts[0]));
-  assert.ok(html.includes('<canvas'),'signable once sent (new id: '+newIdOnSend+')');
-  assert.equal(signRow(rt,'sig_1')['簽署狀態'],'已檢視');
-  assert.match(events(rt,'sig_1','已寄出')[0][6],newIdOnSend?/寄件備份/:/偵測到草稿已寄出/);
+  const token=tokenOf(rt.log.drafts[0]);
+  const html=page(rt,token);
+  if(newIdOnSend)assert.throws(()=>rt.ctx.downloadQuotePdf(token),/無法下載/,'PDF path');
+  else rt.ctx.downloadQuotePdf(token);
+  assert.equal(searches,0,'no Gmail search from the public page (new id: '+newIdOnSend+')');
+  if(!newIdOnSend){
+   assert.ok(html.includes('<canvas'),'signable once sent');
+   assert.equal(signRow(rt,'sig_1')['簽署狀態'],'已檢視');
+   assert.match(events(rt,'sig_1','已寄出')[0][6],/偵測到草稿已寄出/);
+   continue;
+  }
+  // The id no longer finds it: the page waits; the owner's menu run finds it in Sent.
+  assert.ok(!html.includes('<canvas'));
+  assert.equal(signRow(rt,'sig_1')['簽署狀態'],'草稿已建立');
+  rt.ctx.createSignDrafts();
+  assert.equal(searches,1);
+  assert.equal(signRow(rt,'sig_1')['簽署狀態'],'已寄送');
+  assert.match(events(rt,'sig_1','已寄出')[0][6],/寄件備份/);
+  assert.ok(page(rt,token).includes('<canvas'));
  }
+});
+
+test('D-02: one menu run searches Sent at most once for all drafts that need it',()=>{
+ const rt=world({versions:['V1']});
+ rt.gmail.newIdOnSend=true;
+ rt.book['報價版本'].appendRow(rowOf(quoteHeaders,{'報價ID':'quo_2','案件ID':'case_A701','報價名稱':'A701 示範品牌活動 互補','版本':'V1','原案互補追加':'互補','報價組ID':'g1','含稅金額':500,'有效成交版本':'否','來源文件ID':'doc_q1'}));
+ queue(rt,1);queue(rt,2,{'來源文件ID':'doc_q1'});
+ rt.ctx.createSignDrafts();
+ assert.equal(signRow(rt,'sig_2')['簽署狀態'],'草稿已建立',signRow(rt,'sig_2')['備註']);
+ rt.sendDrafts();
+ let searches=0;const search=rt.ctx.GmailApp.search;rt.ctx.GmailApp.search=(...a)=>{searches++;return search(...a);};
+ rt.ctx.createSignDrafts();
+ assert.equal(searches,1);
+ assert.equal(signRow(rt,'sig_1')['簽署狀態'],'已寄送');
+ assert.equal(signRow(rt,'sig_2')['簽署狀態'],'已寄送');
+ rt.ctx.createSignDrafts();
+ assert.equal(searches,1,'nothing left to look for: no search');
 });
 
 test('D-02: 標記已寄出 on the selected row makes the link signable from today',()=>{
@@ -232,7 +265,9 @@ test('F-02: choosing 否 (the draft exists) makes the row 草稿已建立, found
  selectSign(rt,'sig_1');rt.ui.choices.push('NO');rt.ctx.retrySendFromMenu();
  assert.equal(signRow(rt,'sig_1')['簽署狀態'],'草稿已建立');
  rt.sendDrafts();
- assert.ok(page(rt,tokenOf(rt.log.drafts[0])).includes('<canvas'),'found by its link in Sent, without a message id');
+ assert.ok(!page(rt,tokenOf(rt.log.drafts[0])).includes('<canvas'),'the page does not search Sent');
+ rt.ctx.createSignDrafts();
+ assert.ok(page(rt,tokenOf(rt.log.drafts[0])).includes('<canvas'),'the menu run found it by its link in Sent, without a message id');
 });
 
 // ---------- F-03: same quote again to a corrected recipient ----------
@@ -320,4 +355,86 @@ test('F-07: a row that moved while the dialog was open is not touched',()=>{
  assert.match(rt.log.alerts.at(-1),/確認期間有變動/);
  assert.equal(signRow(rt,'sig_1')['簽署狀態'],'草稿已建立');
  assert.equal(signRow(rt,'sig_other')['簽署狀態'],'待寄送');
+});
+
+// ---------- Review follow-ups: F-03 evidence, queue notes ----------
+
+const unit=()=>{
+ const ctx=fakeAppsScript().ctx;const headers=Object.values(ctx.SIGN_HEADERS);
+ const sig=(o)=>{const r=headers.map(()=>'');for(const[k,v]of Object.entries(o))r[headers.indexOf(ctx.SIGN_HEADERS[k])]=v;return r;};
+ const rec=(k,v)=>ctx.versionRecordFor(k,v);
+ return {ctx,headers,sig,rec};
+};
+
+test('F-03: resend vs 取代 is decided per quote, not by the latest send in the case',()=>{
+ const {ctx,headers,sig,rec}=unit();
+ const g='case_A701|g1';
+ // Quote A V1 sent first, then a 互補 quote C sent later; now quote A goes again to a corrected recipient.
+ const rows=[
+  sig({id:'s_a',quoteId:'quo_a',caseId:'case_A701',status:'已檢視',sentAt:'2026-11-10',versionRecord:rec(g,1)}),
+  sig({id:'s_c',quoteId:'quo_c',caseId:'case_A701',status:'已寄送',sentAt:'2026-11-15',versionRecord:rec('quote|quo_c',1)}),
+  sig({id:'s_a2',quoteId:'quo_a',caseId:'case_A701',status:'待寄送',versionRecord:rec(g,1)}),
+ ];
+ const resend=ctx.previousSendFor(headers,rows,2,[]);
+ assert.equal(resend.id,'s_a');assert.equal(resend.sameQuote,true);assert.equal(resend.sentDay,'2026-11-10');
+ // V2 of the same group after the later 互補 send: replaces V1, never the 互補 quote.
+ rows[2]=sig({id:'s_b',quoteId:'quo_b',caseId:'case_A701',status:'待寄送',versionRecord:rec(g,2)});
+ const replaces=ctx.previousSendFor(headers,rows,2,[]);
+ assert.equal(replaces.id,'s_a');assert.equal(replaces.sameQuote,false);
+ // A 互補 quote of its own: nothing to replace.
+ rows[2]=sig({id:'s_d',quoteId:'quo_d',caseId:'case_A701',status:'待寄送',versionRecord:rec('quote|quo_d',1)});
+ assert.equal(ctx.previousSendFor(headers,rows,2,[]),null);
+ // Rows without a record take their group from 報價版本.
+ const qh=Object.values(ctx.QUOTE_SIGN_HEADERS);
+ const q=(o)=>{const r=qh.map(()=>'');for(const[k,v]of Object.entries(o))r[qh.indexOf(ctx.QUOTE_SIGN_HEADERS[k])]=v;return r;};
+ const bare=[sig({id:'s_1',quoteId:'quo_1',caseId:'case_A701',status:'已寄送',sentAt:'2026-11-10'}),sig({id:'s_2',quoteId:'quo_2',caseId:'case_A701',status:'待寄送'})];
+ const quotes=[q({id:'quo_1',caseId:'case_A701',groupId:'g1',role:'原案'}),q({id:'quo_2',caseId:'case_A701',groupId:'g1',role:'原案'})];
+ assert.equal(ctx.previousSendFor(headers,bare,1,[],qh,quotes).id,'s_1');
+});
+
+test('F-03: only an e-mail that really went out counts as an earlier send',()=>{
+ const {ctx,headers,sig,rec}=unit();
+ const g='case_A701|g1';
+ const rows=(status)=>[
+  sig({id:'s_v1',quoteId:'quo_1',caseId:'case_A701',status,sentAt:'2026-11-10',versionRecord:rec(g,1)}),
+  sig({id:'s_v2',quoteId:'quo_2',caseId:'case_A701',status:'待寄送',versionRecord:rec(g,2)}),
+ ];
+ const ev=(type,note='')=>['evt','s_v1',type,new Date(),'system','',note];
+ // A draft voided (or failed) before it was sent: its 寄送時間 is only the draft's creation time.
+ assert.equal(ctx.previousSendFor(headers,rows('已作廢'),1,[]),null);
+ assert.equal(ctx.previousSendFor(headers,rows('已作廢'),1,[ev('作廢','已有較新的報價 quo_2，作廢前狀態 草稿已建立')]),null);
+ assert.equal(ctx.previousSendFor(headers,rows('寄送失敗'),1,[]),null);
+ assert.equal(ctx.previousSendFor(headers,rows('草稿已建立'),1,[]),null);
+ // Evidence: status, an 已寄出 / 檢視 event, or a void of a row that was 已寄送.
+ assert.equal(ctx.previousSendFor(headers,rows('已過期'),1,[]).id,'s_v1');
+ assert.equal(ctx.previousSendFor(headers,rows('已作廢'),1,[ev('已寄出')]).id,'s_v1');
+ assert.equal(ctx.previousSendFor(headers,rows('已作廢'),1,[ev('檢視')]).id,'s_v1');
+ assert.equal(ctx.previousSendFor(headers,rows('已作廢'),1,[ev('作廢','手動作廢，作廢前狀態 已寄送')]).id,'s_v1');
+ // The void notes carry the earlier status, so the proof survives.
+ const rt=world({versions:['V1','V2']});
+ queue(rt,1);rt.ctx.createSignDrafts();rt.sendDrafts();rt.ctx.createSignDrafts();
+ queue(rt,2);rt.ctx.createSignDrafts();
+ assert.match(events(rt,'sig_1','作廢')[0][6],/作廢前狀態 已寄送/);
+ assert.match(rt.log.drafts[1].body,/取代/);
+});
+
+test('queue: a row with several problems lists them all in one note',()=>{
+ const {ctx,headers,sig}=unit();
+ const plan=ctx.planSendQueue(headers,[sig({id:'sig_x',status:'待寄送',recipientEmail:'陳先生'})],'2026-11-17');
+ assert.equal(plan.invalid.length,1);
+ const reason=plan.invalid[0].reason;
+ for(const r of ['缺少報價ID','缺少案件ID','缺少來源文件ID','收件人Email 格式不對'])assert.ok(reason.includes(r),r);
+ assert.equal(ctx.clearDraftBlockNote('老闆備註 無法建立草稿：'+reason),'老闆備註');
+});
+
+test('queue: a stale 無法建立草稿 note goes once the draft is made; other notes stay',()=>{
+ const rt=world();
+ queue(rt,1,{'收件人Email':'陳先生','備註':'Claude 登記'});
+ rt.ctx.createSignDrafts();
+ assert.match(signRow(rt,'sig_1')['備註'],/Claude 登記 無法建立草稿：收件人Email 格式不對/);
+ setCell(rt,'sig_1','收件人Email','buyer@example.com');
+ rt.ctx.createSignDrafts();
+ const row=signRow(rt,'sig_1');
+ assert.equal(row['簽署狀態'],'草稿已建立');
+ assert.equal(row['備註'],'Claude 登記');
 });

@@ -135,8 +135,8 @@ const changes=(c)=>[...c.map(x=>[x.index,x.value])];
 
 test('revision before signing: the e-mail for V2 says it replaces V1',()=>{
  const rows=[
-  sig({id:'sig_v1',caseId:'case_A788',status:'已檢視',sentAt:'2026-11-17',dueDate:'2026-12-01'}),
-  queued('sig_v2','case_A788'),
+  sig({id:'sig_v1',quoteId:'quo_v1',caseId:'case_A788',status:'已檢視',sentAt:'2026-11-17',dueDate:'2026-12-01',versionRecord:versionRecordFor('case_A788|g1',1)}),
+  queued('sig_v2','case_A788',{versionRecord:versionRecordFor('case_A788|g1',2)}),
  ];
  const plan=planSendQueue(signHeaders,rows,'2026-11-19');
  assert.deepEqual([...plan.send],[1]);

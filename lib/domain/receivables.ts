@@ -20,7 +20,8 @@ export function receivableView(invoices:DerivedInvoice[],today:string,{clients=[
   const gross=money(i.gross),date=parseDate(i.date),explicitDue=parseDate(i.dueDate);
   // Without 收款到期日: the paying client's 預設付款天數 first (invoice buyer, else the case's client), then 30 days.
   const clientDays=terms.get(text(i.clientId)||caseClient.get(text(i.caseId))||'')??null;
-  const byClient=clientDays!==null&&Number.isInteger(clientDays);
+  // 0, negative or fractional days are a typo, not a term: treated as unset.
+  const byClient=clientDays!==null&&Number.isInteger(clientDays)&&clientDays>0;
   const termDays=explicitDue?null:byClient?clientDays:DEFAULT_TERM_DAYS;
   const termSource=explicitDue?null:byClient?'client' as const:'default' as const;
   const collected=isCollected(i.collected)||(i.balance!==null&&i.balance<=0);

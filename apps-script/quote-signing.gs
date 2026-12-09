@@ -168,6 +168,20 @@ function maskEmail(value) {
  * Older links are closed by the version rules (planSuperseded) once the new link exists, not here.
  * Open links past their due date expire. Rows left in 寄送中 come from a run that died mid-way.
  */
+var QUEUE_REASONS = {
+  noId: '缺少簽署ID', badId: '簽署ID 只能用英數字、底線、連字號', dupId: '簽署ID 重複',
+  noQuote: '缺少報價ID', noCase: '缺少案件ID', noSource: '缺少來源文件ID'
+};
+var DRAFT_BLOCK_MARK = '無法建立草稿：';
+
+/** 備註 without the 「無法建立草稿：…」 note planSendQueue reasons left; other text stays. */
+function clearDraftBlockNote(notes) {
+  var esc = function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); };
+  var known = Object.keys(QUEUE_REASONS).map(function (k) { return QUEUE_REASONS[k]; }).concat([INVALID_EMAIL_REASON]).map(esc).join('|');
+  var re = new RegExp('\\s*' + esc(DRAFT_BLOCK_MARK) + '(?:' + known + ')(?:；(?:' + known + '))*', 'g');
+  return String(notes == null ? '' : notes).replace(re, '').trim();
+}
+
 function planSendQueue(headers, rows, today) {
   var col = headerIndex(headers, SIGN_HEADERS, SIGN_SHEET);
   var plan = { send: [], expire: [], invalid: [], interrupted: [] };
@@ -175,15 +189,17 @@ function planSendQueue(headers, rows, today) {
   rows.forEach(function (row, i) {
     if (String(row[col.status]).trim() === SIGN_STATUS.sending) { plan.interrupted.push(i); return; }
     if (String(row[col.status]).trim() !== SIGN_STATUS.queued) return;
-    var reason = '';
-    if (!String(row[col.id]).trim()) reason = '缺少簽署ID';
-    else if (!SIGN_ID_PATTERN.test(String(row[col.id]).trim())) reason = '簽署ID 只能用英數字、底線、連字號';
-    else if (seen[String(row[col.id]).trim()] > 1) reason = '簽署ID 重複';
-    else if (!String(row[col.quoteId]).trim()) reason = '缺少報價ID';
-    else if (!String(row[col.caseId]).trim()) reason = '缺少案件ID';
-    else if (!String(row[col.sourceId]).trim()) reason = '缺少來源文件ID';
-    else if (!isEmail(row[col.recipientEmail])) reason = INVALID_EMAIL_REASON;
-    if (reason) { plan.invalid.push({ index: i, reason: reason }); return; }
+    // Every problem of the row at once, so the owner fixes them in one go.
+    var reasons = [];
+    var id = String(row[col.id]).trim();
+    if (!id) reasons.push(QUEUE_REASONS.noId);
+    else if (!SIGN_ID_PATTERN.test(id)) reasons.push(QUEUE_REASONS.badId);
+    else if (seen[id] > 1) reasons.push(QUEUE_REASONS.dupId);
+    if (!String(row[col.quoteId]).trim()) reasons.push(QUEUE_REASONS.noQuote);
+    if (!String(row[col.caseId]).trim()) reasons.push(QUEUE_REASONS.noCase);
+    if (!String(row[col.sourceId]).trim()) reasons.push(QUEUE_REASONS.noSource);
+    if (!isEmail(row[col.recipientEmail])) reasons.push(INVALID_EMAIL_REASON);
+    if (reasons.length) { plan.invalid.push({ index: i, reason: reasons.join('；') }); return; }
     plan.send.push(i);
   });
   rows.forEach(function (row, i) {
@@ -506,28 +522,59 @@ function signBlockReason(status) {
   return '狀態為「' + (status || '空白') + '」，報價尚未寄達客戶，不能標記已簽回。';
 }
 
+/** Statuses that prove the e-mail of a 簽署 row reached the client. */
+var EVIDENCED_SEND_STATUSES = ['已寄送', '已檢視', '已簽回', '已拒絕', '已過期'];
+/** 簽署事件 types that prove the same (a voided row keeps its history there). */
+var EVIDENCED_SEND_EVENTS = ['已寄出', '檢視', '簽回'];
+/** A 作廢 event notes the status the row had; voiding a 已寄送/已檢視 row keeps the proof that it was sent. */
+var VOID_FROM_NOTE = '作廢前狀態 ';
+
 /**
- * The most recent earlier send for the same case (any status past 待寄送), or null. A draft not sent yet is not a send.
- * Used to tell the client that a new e-mail replaces an earlier quote. sameQuote: the earlier e-mail carried the same
- * quote (same 報價ID, so the same version): the new one is a 重新寄送, e.g. to a corrected recipient, not a replacement.
+ * The earlier e-mail a new one follows up, or null. Only rows with evidence their e-mail really went out count:
+ * an evidenced status, an 已寄出/檢視/簽回 event, or a 作廢 event noting it was 已寄送/已檢視 when voided (a draft voided
+ * or failed before it was sent is not a send).
+ * Decided for this quote, not by the latest send in the case:
+ * - sameQuote (重新寄送): an evidenced earlier send of the same 報價ID, e.g. to a corrected recipient. Takes priority.
+ * - otherwise 取代: the latest evidenced earlier send of another quote in the same version group (same 版本紀錄 key;
+ *   rows without a record take the key from 報價版本 when quoteHeaders/quoteRows are given). A 互補 quote is its own
+ *   group, so it never turns a resend into a replacement nor is replaced.
+ * Returns {id, sentDay, status, sameQuote}.
  */
-function previousSendFor(headers, rows, index) {
+function previousSendFor(headers, rows, index, events, quoteHeaders, quoteRows) {
   var col = headerIndex(headers, SIGN_HEADERS, SIGN_SHEET);
   var caseId = String(rows[index][col.caseId]).trim();
   if (!caseId) return null;
   var quoteId = String(rows[index][col.quoteId] || '').trim();
-  var best = null;
-  rows.forEach(function (row, i) {
-    if (i === index || String(row[col.caseId]).trim() !== caseId) return;
-    var status = String(row[col.status]).trim();
-    if (status === SIGN_STATUS.queued || status === SIGN_STATUS.draft || status === SIGN_STATUS.drafted || !row[col.sentAt]) return;
-    var sent = isoDay(row[col.sentAt]);
-    if (!best || sent > best.sentDay) {
-      var otherQuote = String(row[col.quoteId] || '').trim();
-      best = { id: String(row[col.id]).trim(), sentDay: sent, status: status, sameQuote: !!quoteId && otherQuote === quoteId };
+  var quoteKeys = quoteHeaders && quoteRows ? quoteGroupKeys(quoteHeaders, quoteRows) : {};
+  var keyOf = function (row) {
+    var rec = col.versionRecord !== undefined ? parseVersionRecord(row[col.versionRecord]) : null;
+    if (rec) return rec.key;
+    return quoteKeys[String(row[col.quoteId] || '').trim()] || '';
+  };
+  var proven = {};
+  (events || []).forEach(function (r) {
+    var type = String(r[2]).trim();
+    var from = type === '作廢' ? (new RegExp(VOID_FROM_NOTE + '(\\S+)').exec(String(r[6] || '')) || [])[1] : '';
+    if (EVIDENCED_SEND_EVENTS.indexOf(type) >= 0 || (from && EVIDENCED_SEND_STATUSES.indexOf(from) >= 0)) {
+      proven[String(r[1]).trim()] = true;
     }
   });
-  return best;
+  var myKey = keyOf(rows[index]);
+  var resend = null, replaces = null;
+  rows.forEach(function (row, i) {
+    if (i === index || String(row[col.caseId]).trim() !== caseId || !row[col.sentAt]) return;
+    var status = String(row[col.status]).trim();
+    if (EVIDENCED_SEND_STATUSES.indexOf(status) < 0 && !proven[String(row[col.id]).trim()]) return;
+    var sent = isoDay(row[col.sentAt]);
+    var otherQuote = String(row[col.quoteId] || '').trim();
+    var hit = { id: String(row[col.id]).trim(), sentDay: sent, status: status };
+    if (quoteId && otherQuote === quoteId) {
+      if (!resend || sent > resend.sentDay) { hit.sameQuote = true; resend = hit; }
+    } else if (myKey && keyOf(row) === myKey) {
+      if (!replaces || sent > replaces.sentDay) { hit.sameQuote = false; replaces = hit; }
+    }
+  });
+  return resend || replaces;
 }
 
 /**
@@ -1078,38 +1125,59 @@ function applySuperseded_(ss, table, quotes) {
     out.push({ index: v.index, from: String(table.rows[v.index][col.status]).trim() });
     table.rows[v.index][col.status] = SIGN_STATUS.voided;
     writeSignRow_(table, v.index);
-    logSignEvent_(ss, table.rows[v.index][col.id], '作廢', 'system', '', '已有較新的報價 ' + v.by);
+    logSignEvent_(ss, table.rows[v.index][col.id], '作廢', 'system', '', '已有較新的報價 ' + v.by + '，' + VOID_FROM_NOTE + out[out.length - 1].from);
   });
   return out;
 }
 
-/** Whether a plain-text body carries the signing link whose token hashes to tokenHash. */
-function bodyCarriesToken(body, tokenHash, hashFn) {
-  var re = /[?&]t=([0-9a-f]{64})/g, m;
-  while ((m = re.exec(String(body || '')))) if (hashFn(m[1]) === tokenHash) return true;
-  return false;
+/**
+ * token hash -> {date} for every signing link found in sent (non-draft) messages. hashFn hashes a raw token.
+ * messages: objects with isDraft(), getPlainBody(), getDate().
+ */
+function sentLinkIndex(messages, hashFn) {
+  var out = {};
+  (messages || []).forEach(function (m) {
+    if (m.isDraft()) return;
+    var re = /[?&]t=([0-9a-f]{64})/g, x;
+    var body = String(m.getPlainBody() || '');
+    while ((x = re.exec(body))) {
+      var h = hashFn(x[1]);
+      if (!out[h]) out[h] = { date: m.getDate() };
+    }
+  });
+  return out;
 }
 
 /**
- * Fallback when the draft's message cannot be read by its id (an interrupted run never recorded it, or Gmail gave the
- * sent message another id): a message in Sent, not a draft, whose body carries this link. Scans recent threads only.
+ * Owner menu runs only. Fallback when a draft's message cannot be read by its id (an interrupted run never recorded it,
+ * or Gmail gave the sent message another id): a lookup tokenHash -> {sent, found, date} that searches Sent at most once,
+ * on first use, from the earliest 草稿已建立 day, and serves every row from that one result. The public page never
+ * searches Gmail (it only reads the stored message id), so a link holder cannot make the script scan the mailbox.
  */
-function findSentLink_(tokenHash, sinceDay) {
-  if (!tokenHash) return { sent: false, found: false };
-  try {
-    var after = sinceDay ? ' after:' + addCalendarDays_(sinceDay, -1).replace(/-/g, '/') : '';
-    var threads = GmailApp.search('in:sent' + after, 0, 50);
-    for (var t = 0; t < threads.length; t++) {
-      var msgs = threads[t].getMessages();
-      for (var k = 0; k < msgs.length; k++) {
-        if (msgs[k].isDraft()) continue;
-        if (bodyCarriesToken(msgs[k].getPlainBody(), tokenHash, sha256Text_)) return { sent: true, found: true, date: msgs[k].getDate() };
+function sentLinkLookup_(table) {
+  var index = null;
+  return function (tokenHash) {
+    if (!tokenHash) return { sent: false, found: false };
+    if (!index) {
+      index = {};
+      var col = table.col, since = '';
+      table.rows.forEach(function (r) {
+        if (String(r[col.status]).trim() !== SIGN_STATUS.drafted) return;
+        var d = isoDay(r[col.sentAt]);
+        if (d && (!since || d < since)) since = d;
+      });
+      try {
+        var after = since ? ' after:' + addCalendarDays_(since, -1).replace(/-/g, '/') : '';
+        var msgs = [];
+        GmailApp.search('in:sent' + after, 0, 100).forEach(function (t) { msgs = msgs.concat(t.getMessages()); });
+        index = sentLinkIndex(msgs, sha256Text_);
+      } catch (e) {
+        console.log('sentLinkLookup_: ' + e.message);
       }
     }
-  } catch (e) {
-    console.log('findSentLink_: ' + e.message);
-  }
-  return { sent: false, found: false };
+    var hit = index[tokenHash];
+    return hit ? { sent: true, found: true, date: hit.date } : { sent: false, found: false };
+  };
 }
 
 function addCalendarDays_(iso, n) {
@@ -1134,8 +1202,12 @@ function markRowSent_(ss, table, i, when, actor, how) {
   logSignEvent_(ss, row[col.id], '已寄出', actor || 'system', '', how + '，寄出日 ' + day + '，期限到 ' + due);
 }
 
-/** For a 草稿已建立 row: asks Gmail whether the draft went out, and marks the row 已寄送 if it did. Returns true then. */
-function detectDraftSent_(ss, table, i, events) {
+/**
+ * For a 草稿已建立 row: asks Gmail whether the draft went out, and marks the row 已寄送 if it did. Returns true then.
+ * Always reads the stored message id (one cheap call). sentLookup (from sentLinkLookup_, owner menu runs only) is the
+ * Sent-folder fallback; without it nothing is searched.
+ */
+function detectDraftSent_(ss, table, i, events, sentLookup) {
   var col = table.col, row = table.rows[i];
   if (String(row[col.status]).trim() !== SIGN_STATUS.drafted) return false;
   // A duplicated 簽署ID could pick up the other row's draft.
@@ -1146,8 +1218,8 @@ function detectDraftSent_(ss, table, i, events) {
     try { state = draftMessageState(GmailApp.getMessageById(msgId)); } catch (e) { state = { sent: false, found: false }; }
   }
   var via = '偵測到草稿已寄出';
-  if (!state.found) {
-    state = findSentLink_(String(row[col.tokenHash] || '').trim(), isoDay(row[col.sentAt]));
+  if (!state.found && sentLookup) {
+    state = sentLookup(String(row[col.tokenHash] || '').trim());
     via = '在寄件備份找到這封信';
   }
   if (!state.sent) return false;
@@ -1169,7 +1241,8 @@ function signState_(ss, token) {
   if (sameToken > 1) return { state: 'blocked', index: i, reason: 'token雜湊 重複', ss: ss, table: table, col: table.col, row: table.rows[i], signId: String(table.rows[i][table.col.id]).trim() };
   var events = eventRows_(ss);
   syncStatusesFromEvents_(ss, table, events);
-  // A link whose draft was not known to be sent: ask Gmail first, so a client who got the e-mail can sign at once.
+  // A link whose draft was not known to be sent: ask Gmail by the stored message id (no mailbox search from the page),
+  // so a client who got the e-mail can sign at once.
   detectDraftSent_(ss, table, i, events);
   var quotes = quoteTable_(ss);
   applySuperseded_(ss, table, quotes);
@@ -1216,14 +1289,17 @@ function createSignDrafts(e) {
     var events = eventRows_(ss);
     syncStatusesFromEvents_(ss, table, events);
     var r = { done: 0, failed: 0, interrupted: 0, regenerated: 0, sentNow: 0, staleDrafts: 0 };
-    table.rows.forEach(function (row, i) { if (detectDraftSent_(ss, table, i, events)) r.sentNow++; });
+    var sentLookup = sentLinkLookup_(table); // one Sent search at most, shared by every 草稿已建立 row
+    table.rows.forEach(function (row, i) { if (detectDraftSent_(ss, table, i, events, sentLookup)) r.sentNow++; });
     var plan = planSendQueue(table.headers, table.rows, today);
     var countStale = function (voided) { voided.forEach(function (v) { if (v.from === SIGN_STATUS.drafted) r.staleDrafts++; }); };
     plan.invalid.forEach(function (p) {
       var row = table.rows[p.index];
       r.failed++;
-      if (String(row[col.notes]).indexOf(p.reason) >= 0) return;
-      row[col.notes] = (String(row[col.notes] || '') + ' 無法建立草稿：' + p.reason).trim();
+      // An earlier note for problems since fixed is replaced, not stacked.
+      var notes = (clearDraftBlockNote(row[col.notes]) + ' ' + DRAFT_BLOCK_MARK + p.reason).trim();
+      if (notes === String(row[col.notes] || '').trim()) return;
+      row[col.notes] = notes;
       writeSignRow_(table, p.index);
     });
     plan.interrupted.forEach(function (i) {
@@ -1242,6 +1318,8 @@ function createSignDrafts(e) {
     var quotes = quoteTable_(ss);
     countStale(applySuperseded_(ss, table, quotes));
     if (!plan.send.length) return r;
+    // Read again: this run may have logged 已寄出 and 作廢 events that tell which earlier rows really went out.
+    events = eventRows_(ss);
     var url = webAppUrl_();
     if (!url) throw new Error('尚未設定 sign_webapp_url：請先部署網頁應用程式，並把網址填入「設定」分頁。');
     var files = documentFileIds_(ss);
@@ -1281,7 +1359,7 @@ function createSignDrafts(e) {
         // A lower version must not get a link once a higher one has been issued: it could never be signed.
         var v = versionBlockReason(table.headers, table.rows, i, quotes.headers, quotes.rows);
         if (v.reason) throw permanent_(v.reason);
-        var prev = previousSendFor(table.headers, table.rows, i);
+        var prev = previousSendFor(table.headers, table.rows, i, events, quotes.headers, quotes.rows);
         var mail = buildSignEmail({
           title: quote.title, gross: quote.gross, recipientName: row[col.recipientName], link: url + '?t=' + token, due: due,
           replaces: prev && !prev.sameQuote ? prev.sentDay : '', resend: prev && prev.sameQuote ? prev.sentDay : '', regenerated: regenerated
@@ -1311,7 +1389,7 @@ function createSignDrafts(e) {
       // until the draft is sent (草稿已建立 -> 已寄送).
       row[col.status] = SIGN_STATUS.drafted;
       row[col.reminders] = 0;
-      row[col.notes] = clearSendFailureNote(row[col.notes]);
+      row[col.notes] = clearDraftBlockNote(clearSendFailureNote(row[col.notes]));
       writeSignRow_(table, i);
       logSignEvent_(ss, signId, '建立草稿', Session.getEffectiveUser().getEmail(), '',
         '草稿收件人 ' + row[col.recipientEmail] + (regenerated ? '，中斷後重新產生' : '') + (messageId ? '｜郵件ID ' + messageId : ''));
@@ -1744,7 +1822,7 @@ function markSigned_(signId, docId, actor, index) {
   }
   if (i < 0) return '找不到簽署ID ' + signId;
   // The client replied to the e-mail, so the draft most likely went out: let Gmail confirm it first.
-  detectDraftSent_(ss, table, i, events);
+  detectDraftSent_(ss, table, i, events, sentLinkLookup_(table));
   if (!/^doc_/.test(docId)) return '簽回文件ID 須為 doc_ 開頭';
   if (signIdCounts(table.headers, table.rows)[signId] > 1) return signId + ' 未標記：簽署ID 重複，請先修正「簽署」分頁。';
   var row = table.rows[i];
@@ -1847,7 +1925,7 @@ function voidSignatureFromMenu() {
     if (VOIDABLE_STATUSES.indexOf(status) < 0) return signId + ' 狀態為' + status + '，不能作廢。';
     table.rows[i][col.status] = SIGN_STATUS.voided;
     writeSignRow_(table, i);
-    logSignEvent_(ss, signId, '作廢', Session.getActiveUser().getEmail() || 'owner', '', '手動作廢');
+    logSignEvent_(ss, signId, '作廢', Session.getActiveUser().getEmail() || 'owner', '', '手動作廢，' + VOID_FROM_NOTE + status);
     return signId + ' 已作廢，連結立即失效，之後也不能再改回。' +
       (status === SIGN_STATUS.drafted ? '這份草稿還沒寄出，請到 Gmail 草稿匣刪除它。' : '');
   });

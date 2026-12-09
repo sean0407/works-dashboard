@@ -81,17 +81,22 @@ test('the hourly import does not register the uploaded PDF a second time',()=>{
 });
 
 test('a registered V2 closes V1 at once (the row counts as issued) and gets its own draft',()=>{
- const rt=world();
- register(rt,{n:1,version:'V1'});
- rt.ctx.createSignDrafts();
- const t1=/[?&]t=([0-9a-f]{64})/.exec(rt.log.drafts[0].body)[1];
- register(rt,{n:2,version:'V2'});
- assert.equal(rt.ctx.signState_(rt.ss,t1).state,'voided','V1 is voided as soon as V2 is registered, before its draft exists');
- rt.ctx.createSignDrafts();
- assert.equal(rt.log.drafts.length,2);
- assert.match(rt.log.drafts[1].subject,/更新版/);
- assert.equal(signRow(rt,'sig_'+'1'.padStart(16,'0'))['簽署狀態'],'已作廢');
- assert.equal(signRow(rt,'sig_'+'2'.padStart(16,'0'))['簽署狀態'],'草稿已建立');
+ for(const v1Sent of [true,false]){
+  const rt=world();
+  register(rt,{n:1,version:'V1'});
+  rt.ctx.createSignDrafts();
+  if(v1Sent){rt.sendDrafts();rt.ctx.createSignDrafts();}
+  const t1=/[?&]t=([0-9a-f]{64})/.exec(rt.log.drafts[0].body)[1];
+  register(rt,{n:2,version:'V2'});
+  assert.equal(rt.ctx.signState_(rt.ss,t1).state,'voided','V1 is voided as soon as V2 is registered, before its draft exists');
+  rt.ctx.createSignDrafts();
+  assert.equal(rt.log.drafts.length,2);
+  // Only a V1 e-mail the client really got is "replaced"; a V1 draft voided before it went out is not mentioned.
+  if(v1Sent)assert.match(rt.log.drafts[1].subject,/更新版/);
+  else assert.doesNotMatch(rt.log.drafts[1].body,/取代/);
+  assert.equal(signRow(rt,'sig_'+'1'.padStart(16,'0'))['簽署狀態'],'已作廢');
+  assert.equal(signRow(rt,'sig_'+'2'.padStart(16,'0'))['簽署狀態'],'草稿已建立');
+ }
 });
 
 test('a 互補 quote is its own group: its version record uses quote|報價ID',()=>{

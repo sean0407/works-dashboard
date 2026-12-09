@@ -7,8 +7,9 @@ export const METADATA_ACTION='get_spreadsheet_metadata';
 const definitions: Record<string,{sheet:string;columns:Record<string,string>}> = schema.collections;
 const statusFields:Record<string,string[]>={cases:['mode','status','executionStatus','closureStatus','reviewStatus'],invoices:['status'],receipts:['recordType'],documents:['kind','reviewStatus']};
 export type TargetConfig={spreadsheetId?:string;spreadsheetUrl?:string;driveFolderUrl?:string};
-/** Sheets another program writes (the quote-signing Apps Script appends columns it needs): read by header name, only
- * the listed columns, so contact details in the other columns are never loaded. */
+/** Sheets another program writes (the quote-signing Apps Script appends columns it needs): matched by header name.
+ * The request reads whole rows (columns A to the sheet's last column, at most HEADER_MATCHED_MAX_COLUMNS); the parser
+ * keeps only the listed columns and drops the rest (e.g. contact details) before anything is stored or shown. */
 const HEADER_MATCHED=new Set<string>(schema.headerMatched);
 /** The widest header-matched sheet the dashboard will read. */
 const HEADER_MATCHED_MAX_COLUMNS=60;
