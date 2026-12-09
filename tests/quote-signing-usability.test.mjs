@@ -131,6 +131,20 @@ test('D-02: one menu run searches Sent at most once for all drafts that need it'
  assert.equal(searches,1,'nothing left to look for: no search');
 });
 
+test('D-02: the menu pages through Sent, so unrelated mail cannot hide the signing e-mail',()=>{
+ const rt=world({versions:['V1']});
+ rt.gmail.newIdOnSend=true;
+ queue(rt,1);
+ rt.ctx.createSignDrafts();
+ rt.sendDrafts();
+ const other={isDraft:()=>false,getPlainBody:()=>'unrelated',getDate:()=>new Date()};
+ const search=rt.ctx.GmailApp.search,pages=[];
+ rt.ctx.GmailApp.search=(q,start,max)=>{pages.push(start);const all=[...Array(150)].map(()=>({getMessages:()=>[other]})).concat(search(q));return all.slice(start,start+max);};
+ rt.ctx.createSignDrafts();
+ assert.equal(signRow(rt,'sig_1')['簽署狀態'],'已寄送');
+ assert.deepEqual(pages,[0,100]);
+});
+
 test('D-02: 標記已寄出 on the selected row makes the link signable from today',()=>{
  const rt=world();
  queue(rt,1);

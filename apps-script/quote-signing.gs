@@ -1154,6 +1154,9 @@ function sentLinkIndex(messages, hashFn) {
  * on first use, from the earliest 草稿已建立 day, and serves every row from that one result. The public page never
  * searches Gmail (it only reads the stored message id), so a link holder cannot make the script scan the mailbox.
  */
+/** Threads read at most by one Sent search (pages of 100); past this the owner uses 標記已寄出. */
+var SENT_SEARCH_MAX = 1000;
+
 function sentLinkLookup_(table) {
   var index = null;
   return function (tokenHash) {
@@ -1169,7 +1172,12 @@ function sentLinkLookup_(table) {
       try {
         var after = since ? ' after:' + addCalendarDays_(since, -1).replace(/-/g, '/') : '';
         var msgs = [];
-        GmailApp.search('in:sent' + after, 0, 100).forEach(function (t) { msgs = msgs.concat(t.getMessages()); });
+        // Page through Sent: unrelated mail sent since the draft must not push the signing e-mail off the first page.
+        for (var start = 0; start < SENT_SEARCH_MAX; start += 100) {
+          var page = GmailApp.search('in:sent' + after, start, 100);
+          page.forEach(function (t) { msgs = msgs.concat(t.getMessages()); });
+          if (page.length < 100) break;
+        }
         index = sentLinkIndex(msgs, sha256Text_);
       } catch (e) {
         console.log('sentLinkLookup_: ' + e.message);

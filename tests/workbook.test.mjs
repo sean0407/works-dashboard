@@ -21,7 +21,7 @@ test('all reads use fixed target and read-only action, appended row pages partic
   if(action==='get_spreadsheet_metadata')return {status:'success',result:{content:[],structuredContent:{sheets:Object.values(schema.collections).map(d=>({properties:{title:d.sheet,gridProperties:{rowCount:4,columnCount:40}}}))}}};
   visited.add(args.sheet_name);
   assert.equal(action,'get_spreadsheet_range');assert.equal(args.value_render_option,'UNFORMATTED_VALUE');const def=Object.values(schema.collections).find(s=>s.sheet===args.sheet_name);const keys=Object.keys(def.columns);const h=Object.values(def.columns);
-  if(args.range==='A1:B4')return {status:'success',result:{content:[],structuredContent:{values:[[h[0]],['row1'],[],['rowAfterGap']]}}};
+  if(/^A1:[A-Z]+4$/.test(args.range))return {status:'success',result:{content:[],structuredContent:{values:[[h[0]],['row1'],[],['rowAfterGap']]}}};
   const row=id=>keys.map(k=>k==='id'||k==='key'?id:k==='value'?'test':'');return {status:'success',result:{content:[],structuredContent:{values:args.range.startsWith('A1:')?[h,row('row1')]:[[],row('rowAfterGap')]}}};};
  const a=await loadWorkbook(invoke,{spreadsheetId:'native_test_id'},{pageSize:2});assert.equal(a.status,'success');assert.equal(a.data.cases.length,2);assert.equal(a.data.cases[1].id,'rowAfterGap');assert.equal(calls,1+schema.sourceCollections.length*3);assert.deepEqual([...visited].sort(),['客戶','案件商機','報價版本','發票','收款','文件','設定','發包項目','報價明細備份','簽署'].sort());assert.equal(a.data.quoteItems.length,2);
 });
@@ -62,4 +62,13 @@ test('an error names the physical sheet row even after blank rows',()=>{
  const heads=Object.values(schema.collections.cases.columns),keys=Object.keys(schema.collections.cases.columns);
  const row=o=>keys.map(k=>o[k]??'');
  assert.throws(()=>parseSheet('cases',[heads,row({id:'c1'}),row({}),row({number:'X1'})]),/第 4 列缺少識別碼/);
+});
+test('a 簽署 sheet read by header keeps its last rows even when columns A and B are optional and blank',async()=>{
+ const def=schema.collections.signatures,cols=def.columns;
+ const order=[cols.viewedAt,cols.signedAt,...Object.values(cols).filter(h=>h!==cols.viewedAt&&h!==cols.signedAt)];
+ const cell=(h,o)=>({[cols.id]:o.id,[cols.quoteId]:'q1',[cols.caseId]:'c1',[cols.status]:'已寄送'})[h]??'';
+ const rows={meta:meta(),'簽署':()=>[order,order.map(h=>cell(h,{id:'sig_1'})),order.map(h=>cell(h,{id:'sig_2'}))]};
+ const a=await loadWorkbook(reader(rows),{spreadsheetId:'native_test_id'});
+ assert.equal(a.status,'success',a.message);
+ assert.deepEqual(a.data.signatures.map(s=>s.id),['sig_1','sig_2']);
 });

@@ -91,11 +91,12 @@ export async function loadWorkbook(invoke:(id:string,action:string,args:any)=>Pr
   try{
    // Bound the read by the ID and the next column: a last row whose ID was left blank must reach parseSheet (and fail
    // loudly there, like any other row missing its ID) instead of silently falling off the end.
-   const idResult=await invoke(CONNECTOR_ID,READ_ACTION,{spreadsheet_id:config.spreadsheetId,sheet_name:def.sheet,range:`A1:B${sheetBounds.get(def.sheet)}`,value_render_option:'UNFORMATTED_VALUE'});
+   const idResult=await invoke(CONNECTOR_ID,READ_ACTION,{spreadsheet_id:config.spreadsheetId,sheet_name:def.sheet,range:`A1:${HEADER_MATCHED.has(key)?columnName(sheetWidths.get(def.sheet)!):'B'}${sheetBounds.get(def.sheet)}`,value_render_option:'UNFORMATTED_VALUE'});
    if(idResult?.status!=='success'){failure=idResult?.status?idResult:{status:'upstream_error',message:'來源識別碼未確認讀取成功。'};return;}
    const ids=extractValues(idResult.result);let lastRow=1;
    const filled=(v:unknown)=>v!==''&&v!=null;
-   ids.forEach((row,index)=>{if(filled(row[0])||filled(row[1]))lastRow=index+1;});
+   // A sheet read by header (簽署) may have its ID in any column: any filled cell keeps the row.
+   ids.forEach((row,index)=>{if(row.some(filled))lastRow=index+1;});
    for(let start=1;start<=lastRow;start+=pageSize){
    const end=Math.min(start+pageSize-1,lastRow);const result=await invoke(CONNECTOR_ID,READ_ACTION,{spreadsheet_id:config.spreadsheetId,sheet_name:def.sheet,range:`A${start}:${columnName(sheetWidths.get(def.sheet)!)}${end}`,value_render_option:'UNFORMATTED_VALUE'});
    if(result?.status!=='success'){failure=result?.status?result:{status:'upstream_error',message:'來源未確認讀取成功。'};return;}
