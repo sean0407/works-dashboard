@@ -1545,7 +1545,7 @@ function signPageHtml_(view, token) {
     'td{padding:8px 0;border-bottom:1px solid #eee}td:first-child{color:#666;width:96px}' +
     'button{background:#e8743b;color:#fff;border:0;border-radius:6px;padding:12px 18px;font-size:16px;width:100%;cursor:pointer}' +
     '.note{background:#fdf1ea;border-radius:6px;padding:12px;font-size:14px;margin-top:16px}' +
-    'h2{font-size:17px;margin:24px 0 4px}label{display:block;font-size:14px;color:#444;margin-top:12px}' +
+    'h2{font-size:17px;margin:24px 0 4px}h3{font-size:15px;margin:18px 0 2px}label{display:block;font-size:14px;color:#444;margin-top:12px}' +
     'input:not([type=checkbox]){display:block;width:100%;box-sizing:border-box;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:6px;margin-top:4px}' +
     'canvas{display:block;width:100%;height:180px;border:1px dashed #999;border-radius:6px;background:#fff;touch-action:none;margin-top:4px}' +
     '.ck{display:flex;gap:8px;align-items:flex-start;margin:14px 0}.ghost{background:#fff;color:#e8743b;border:1px solid #e8743b}' +
@@ -1561,16 +1561,17 @@ function signPageHtml_(view, token) {
       '<tr><td>有效期限</td><td>' + escapeHtml(view.due) + '</td></tr></table>' +
       '<button id="dl" class="ghost" onclick="dl()">下載報價單 PDF</button>' + reply +
       '<h2>線上簽回</h2>' +
+      '<h3>第一步：取得驗證碼</h3><div class="muted">請先按下方按鈕，驗證碼會寄到報價信的收件人信箱 ' + escapeHtml(view.maskedEmail) + '。' +
+      '如果由其他人簽署（例如主管），請收件人收信後把驗證碼轉交給簽署人。收到驗證碼後再回到本頁簽名。</div>' +
+      '<button id="sc" class="ghost" style="margin-top:8px" onclick="sendCode()">寄送驗證碼</button><div id="cmsg" class="err"></div>' +
+      '<label>驗證碼（6 位數）<input id="cd" maxlength="6" inputmode="numeric" autocomplete="one-time-code"></label>' +
+      '<h3>第二步：簽名確認</h3>' +
       '<label>簽署人姓名<input id="nm" maxlength="60" autocomplete="name"></label>' +
       '<label>職稱（選填）<input id="tt" maxlength="60" autocomplete="organization-title"></label>' +
       '<div class="muted" style="margin-top:12px">請在下方框內簽名</div>' +
       '<canvas id="pad"></canvas>' +
       '<div style="text-align:right"><a href="#" onclick="clearPad();return false" class="muted">清除重簽</a></div>' +
       '<label class="ck"><input type="checkbox" id="ok"> 我已閱讀報價單內容，並同意以此電子簽名確認本報價。</label>' +
-      '<div class="muted">為確認簽署，請按下方按鈕，驗證碼會寄到報價信的收件人信箱 ' + escapeHtml(view.maskedEmail) + '。' +
-      '如果由其他人簽署（例如主管），請收件人收信後把驗證碼轉交給簽署人。</div>' +
-      '<button id="sc" class="ghost" style="margin-top:8px" onclick="sendCode()">寄送驗證碼</button>' +
-      '<label>驗證碼（6 位數）<input id="cd" maxlength="6" inputmode="numeric" autocomplete="one-time-code"></label>' +
       '<button id="go" style="margin-top:16px" onclick="send()">確認簽回</button><div id="msg" class="err"></div>' +
       '<div class="note">送出後可下載簽回證明留存。如有問題，請按上方「有問題請回信」，或直接回覆寄給您的信件。</div>' +
       '<script>var T=' + JSON.stringify(token) + ';' + SIGN_PAGE_SCRIPT + '</script>';
@@ -1592,7 +1593,7 @@ var SIGN_PAGE_SCRIPT = [
   'c.addEventListener("pointermove",function(e){if(!down)return;var p=pos(e);x.lineTo(p[0],p[1]);x.stroke();drawn=true;e.preventDefault();});',
   '["pointerup","pointercancel","pointerleave"].forEach(function(n){c.addEventListener(n,function(){down=false;});});',
   'function clearPad(){x.save();x.setTransform(1,0,0,1,0,0);x.clearRect(0,0,c.width,c.height);x.restore();drawn=false;}',
-  'function sendCode(){var b=document.getElementById("sc"),m=document.getElementById("msg");m.textContent="";b.disabled=true;b.textContent="寄送中…";',
+  'function sendCode(){var b=document.getElementById("sc"),m=document.getElementById("cmsg");m.textContent="";b.disabled=true;b.textContent="寄送中…";',
   'google.script.run.withSuccessHandler(function(r){b.textContent="已寄到 "+r.sentTo+"（一分鐘後可重寄）";setTimeout(function(){b.disabled=false;b.textContent="重新寄送驗證碼";},60000);})',
   '.withFailureHandler(function(e){b.disabled=false;b.textContent="寄送驗證碼";m.textContent=e.message;}).requestSignCode(T);}',
   'function send(){var m=document.getElementById("msg"),b=document.getElementById("go"),n=document.getElementById("nm").value.trim(),cd=document.getElementById("cd").value.trim();m.textContent="";',

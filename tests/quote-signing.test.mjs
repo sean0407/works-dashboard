@@ -262,6 +262,10 @@ test('signing page shows the signature form only while the link is open',()=>{
  assert.ok(open.includes('<canvas id="pad">'));
  assert.ok(open.includes('submitSignature'));
  assert.ok(open.includes('A788 &lt;報價&gt;'));
+ // G-04: the code is mailed before anything is drawn or typed, so leaving for the mail app loses nothing
+ assert.ok(open.indexOf('id="sc"')<open.indexOf('id="nm"')&&open.indexOf('id="cd"')<open.indexOf('<canvas'));
+ // a failed send shows its error next to the button, not below the signature pad
+ assert.ok(open.indexOf('id="cmsg"')>open.indexOf('id="sc"')&&open.indexOf('id="cmsg"')<open.indexOf('id="nm"')&&open.includes('getElementById("cmsg")'));
  for(const state of ['signed','voided','expired','declined','invalid']){
   const html=signPageHtml_({state},token);
   assert.ok(!html.includes('<canvas'),state);
